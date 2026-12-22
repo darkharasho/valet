@@ -7,3 +7,4 @@ pub mod spike;
 pub mod pool;
 pub mod settle;
 pub mod audit;
+pub mod auth;

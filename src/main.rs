@@ -1,4 +1,4 @@
-use valet::{chrome, spike};
+use valet::{auth, chrome, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -16,6 +16,21 @@ enum Cmd {
         #[command(subcommand)]
         step: SpikeStep,
     },
+    /// Manage client tokens.
+    Client {
+        #[command(subcommand)]
+        action: ClientAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientAction {
+    /// Create a client and print its token (shown once).
+    Add { name: String },
+    /// List client names.
+    List,
+    /// Remove a client.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -44,6 +59,28 @@ enum Mode {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
+        Cmd::Client { action } => {
+            let path = auth::clients_path();
+            let mut clients = auth::Clients::load(&path)?;
+            match action {
+                ClientAction::Add { name } => {
+                    let token = clients.add(&name)?;
+                    clients.save(&path)?;
+                    println!("{token}");
+                    eprintln!("Set VALET_TOKEN for this client. The token is not shown again.");
+                }
+                ClientAction::List => {
+                    for n in clients.names() {
+                        println!("{n}");
+                    }
+                }
+                ClientAction::Remove { name } => {
+                    clients.remove(&name)?;
+                    clients.save(&path)?;
+                }
+            }
+            Ok(())
+        }
         Cmd::Spike { step: SpikeStep::Signin { profile } } => spike::signin(&profile).await,
         Cmd::Spike { step: SpikeStep::Check { profile, mode } } => {
             let modes: Vec<chrome::Display> = if mode.is_empty() {
