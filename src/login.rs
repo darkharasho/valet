@@ -203,13 +203,15 @@ const DETECT_JS: &str = r#"(() => {
     const t = (el.getAttribute('type') || 'text').toLowerCase();
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
     if (ac.includes('one-time-code')) return 'otp';
+    // Card fields (cc-csc, cc-number, ...) are never sign-in fields.
+    if (ac.some(a => a.startsWith('cc-'))) return null;
     if (t === 'password') return 'password';
     if (!['text', 'tel', 'number', 'email'].includes(t)) return null;
     const h = hint(el);
     const numeric = ['numeric', 'decimal'].includes((el.inputMode || '').toLowerCase()) ||
       t === 'tel' || t === 'number' || (el.maxLength > 0 && el.maxLength <= 10) || /\d|0-9/.test(el.pattern || '');
     if (t !== 'email' && numeric && /code|otp|2fa|totp|one.?time/.test(h) &&
-      !/postal|zip|promo|coupon|gift|discount|referral|voucher/.test(h)) return 'otp';
+      !/postal|zip|promo|coupon|gift|discount|referral|voucher|cvc|cvv|csc|security code|card|area|phone|tel/.test(h)) return 'otp';
     if (ac.includes('username') || ac.includes('email') || t === 'email') return 'username';
     if (t === 'text' && /user|e-?mail|login|identifier/.test(h)) return 'username';
     return null;
@@ -220,35 +222,6 @@ const DETECT_JS: &str = r#"(() => {
     const k = kind(el);
     if (k) found[k].push(el);
   }
-  const anchor = found.password[0] || found.otp[0];
-  const form = anchor ? anchor.form : null;
-  const pick = list => form ? (list.find(e => e.form === form) || null) : (list[0] || null);
-  let username = pick(found.username);
-  const password = pick(found.password), otp = pick(found.otp);
-  const last = otp || password || username;
-  let submit = null;
-  if (last) {
-    if (last.form) {
-      submit = Array.from(last.form.elements).find(b =>
-        (b.tagName === 'BUTTON' || b.tagName === 'INPUT') && (b.type === 'submit' || b.type === 'image') && shown(b)) || null;
-    }
-    const words = /^\s*(sign in|log in|login|next|continue|submit|verify)\b/i;
-    for (let n = last.parentElement, i = 0; !submit && n && i < 6; n = n.parentElement, i++) {
-      submit = Array.from(n.querySelectorAll('button,[role=button],input[type=submit]')).find(b =>
-        shown(b) && words.test(b.textContent || b.value || b.getAttribute('aria-label') || '')) || null;
-    }
-  }
-  // A username-only page is a sign-in form only if the field says so
-  // (autocomplete) or its submit control reads like signing in.
-  if (username && !password && !otp) {
-    const ac = (username.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
-    const label = submit ? (submit.textContent || submit.value || submit.getAttribute('aria-label') || '') : '';
-    if (!ac.includes('username') && !ac.includes('webauthn') &&
-        !/sign[ -]?in|log ?in|next|continue/i.test(label)) {
-      username = null;
-      submit = null;
-    }
-  }
   const vis = e => !e.checkVisibility || e.checkVisibility({ checkVisibilityCSS: true });
   let heading = '';
   for (const sel of ['h1,[role=heading][aria-level="1"]', 'h2,[role=heading][aria-level="2"]', '[role=heading],h3']) {
@@ -256,6 +229,45 @@ const DETECT_JS: &str = r#"(() => {
     if (e) { heading = e.innerText || e.textContent || ''; break; }
   }
   if (!heading.trim()) heading = document.title || '';
+  const anchor = found.password[0] || found.otp[0];
+  const form = anchor ? anchor.form : null;
+  const pick = list => form ? (list.find(e => e.form === form) || null) : (list[0] || null);
+  let username = pick(found.username), otp = pick(found.otp);
+  const password = pick(found.password);
+  const label = b => b ? (b.textContent || b.value || b.getAttribute('aria-label') || '') : '';
+  const submitOf = el => {
+    let b = null;
+    if (el.form) {
+      b = Array.from(el.form.elements).find(b =>
+        (b.tagName === 'BUTTON' || b.tagName === 'INPUT') && (b.type === 'submit' || b.type === 'image') && shown(b)) || null;
+    }
+    const words = /^\s*(sign in|log in|login|next|continue|submit|verify)\b/i;
+    for (let n = el.parentElement, i = 0; !b && n && i < 6; n = n.parentElement, i++) {
+      b = Array.from(n.querySelectorAll('button,[role=button],input[type=submit]')).find(b =>
+        shown(b) && words.test(label(b))) || null;
+    }
+    return b;
+  };
+  // A code field without a password counts only if it says so
+  // (autocomplete) or its submit control or the heading reads like
+  // signing in / verification (not a checkout or profile form).
+  if (otp && !password) {
+    const ac = (otp.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    const signin = /verif|code|sign[ -]?in|log ?in|2-step|two-step|continue|next|submit/i;
+    if (!ac.includes('one-time-code') && !signin.test(label(submitOf(otp))) && !signin.test(heading)) otp = null;
+  }
+  const last = otp || password || username;
+  let submit = last ? submitOf(last) : null;
+  // A username-only page is a sign-in form only if the field says so
+  // (autocomplete) or its submit control reads like signing in.
+  if (username && !password && !otp) {
+    const ac = (username.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    if (!ac.includes('username') && !ac.includes('webauthn') &&
+        !/sign[ -]?in|log ?in|next|continue/i.test(label(submit))) {
+      username = null;
+      submit = null;
+    }
+  }
   return {
     username, password, otp, submit,
     passwords: found.password.filter(e => !form || e.form === form).length,

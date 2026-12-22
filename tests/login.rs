@@ -170,6 +170,24 @@ fn pages() -> Vec<(&'static str, String)> {
             ),
         ),
         (
+            "/checkout",
+            page(
+                "<h1>Checkout</h1><form id=f><label>Security code <input name=cvc autocomplete=cc-csc inputmode=numeric maxlength=4></label>\
+                 <label>Area code <input type=tel name=area maxlength=4></label>\
+                 <input name=member_code inputmode=numeric maxlength=6 aria-label=\"Member code\">\
+                 <button type=submit>Pay now</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('paid')}</script>",
+            ),
+        ),
+        (
+            "/code2",
+            page(
+                "<h1>Enter the code from your app</h1><form id=f><input name=otp inputmode=numeric maxlength=6 aria-label=Code>\
+                 <button type=submit>Verify</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('code2');location.href='/home'}</script>",
+            ),
+        ),
+        (
             "/hop",
             page(
                 "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
@@ -629,6 +647,46 @@ async fn signed_in_page_with_other_inputs_is_left_alone() {
         assert_eq!(eval(&pool, "t1", "document.querySelector('[name=news]').value").await, "");
         assert_eq!(eval(&pool, "t1", "document.querySelector('[name=postal_code]').value").await, "");
         assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn checkout_codes_are_not_otp() {
+    let (base, pool, p) = setup!("login-checkout");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/checkout")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert!(res.steps.is_empty());
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=cvc]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=area]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=member_code]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.paid || ''").await, "");
+        assert_eq!(rig.count("--otp"), 0, "{}", rig.log());
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn code_page_without_autocomplete_is_filled() {
+    let (base, pool, p) = setup!("login-code2");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/code2")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["otp"]);
+        assert_eq!(rig.count("--otp"), 1, "{}", rig.log());
+        assert_eq!(eval(&pool, "t1", "sessionStorage.code2").await, "1");
         Ok(())
     }
     .await;
