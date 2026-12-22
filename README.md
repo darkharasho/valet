@@ -1,0 +1,99 @@
+# Valet
+
+A headless browser daemon built for AI agents. Valet gives any agent a logged-in Chromium session on demand, fills logins from 1Password without the agent ever seeing a secret, and only brings in a human when a site truly needs one.
+
+> Status: design stage. Nothing works yet.
+
+## Why
+
+Agents can handle most web chores, but the usual ways of giving them a browser get in the way:
+
+- **Setup friction:** someone opens Chrome, goes to the page and grants access for each task.
+- **A visible window:** a 10-second task still takes over part of the desktop.
+- **Narrow scope:** extensions and tab-attach tools are tied to one tab or origin, so following links breaks.
+- **Logins:** 2FA, expired sessions and CAPTCHAs stop the agent cold, and handing it passwords is unsafe.
+
+Valet is for the tasks `curl` can't do: JavaScript-heavy consoles like App Store Connect and Google Play Console, multi-step sign-ins, and pages with no API.
+
+## Goals
+
+- No setup per task: agents connect over MCP or a CLI and start working.
+- Headless by default, with a visible window only during a handoff.
+- Free navigation across sites in one session.
+- Logins handled from 1Password without the agent seeing a secret.
+- Sessions that persist, so 2FA handoffs are rare.
+- Pages exposed as accessibility-tree snapshots, not screenshots.
+
+**Non-goals:** a new rendering engine (Chromium renders), a browser for humans to browse in, replacing official APIs, or defeating bot detection on sites that forbid automation.
+
+## Architecture
+
+```
+Agents ──▶ ┌──────────── valet daemon ────────────┐
+(Claude,   │ Tool server   MCP + CLI, local only  │
+ sai-rs,   │      │ every call checked            │
+ scripts)  │ Policy + audit ───── CDP ──────────────▶ Chromium profiles
+           │ Login filler ────── read ──────────────▶ 1Password (agent vault)
+           │ Handoff manager ─── notify ────────────▶ You (phone, desktop)
+           └──────────────────────────────────────┘
+```
+
+Valet is a Rust daemon that drives Chromium over the Chrome DevTools Protocol (CDP). Every agent call goes through the tool server and the policy layer before it reaches Chromium.
+
+## Profiles
+
+Each identity gets its own saved Chromium profile (for example `apple-dev`, `google-dev`, `personal`), so cookies and "trust this device" flags survive restarts. Profiles are the unit of trust: each lists the 1Password items it may use.
+
+## 1Password
+
+Valet fills credentials itself. No password or one-time code ever reaches the agent, a log or a network capture.
+
+- **Service account (unattended):** read-only access to one "Agent Browser" vault. It can't see the Personal vault or any other vault.
+- **Desktop app (per use):** for a login outside that vault, Valet asks you to approve with 1Password's biometric unlock, uses the item once, then offers to move it into the agent vault.
+
+**Login flow:** detect the sign-in form → find items saved for the page's exact domain → type username and password → enter the one-time code if the item has one → hand off for push, SMS or trusted-device codes. The agent gets back `logged_in`, `needs_human` or `no_match`.
+
+**Domain binding:** an item is only ever filled on its saved domain, whatever the agent asks. No tool returns a secret.
+
+## Human handoff
+
+When a page needs a person (2FA push, CAPTCHA, approving a risky action), Valet sends a notification. Clicking it shows that tab in a visible window. Once the page moves on, the window closes and the agent resumes.
+
+## Agent tools
+
+| Tool | What it does |
+| --- | --- |
+| `open(profile, url)` | Opens a tab in a profile |
+| `snapshot(tab)` | Accessibility tree with stable element refs |
+| `act(tab, ref, action, value?)` | Click, type, select, scroll, upload |
+| `navigate(tab, url)` | Goes anywhere; no origin limit |
+| `login(tab)` | Runs the 1Password login flow |
+| `wait_human(tab)` | Blocks until a handoff ends |
+| `screenshot(tab)` | Image for when the tree isn't enough |
+| `network(tab)` | Recent requests, secrets removed |
+| `close(tab)` | Closes the tab |
+
+## Learning site APIs (later)
+
+After an agent finishes a task by driving pages, Valet can turn the network calls it saw into a direct tool (for example `play_console.list_reviews(app)`) that runs inside the logged-in session. If the site changes, it falls back to driving pages.
+
+## Safety
+
+- Page content is untrusted data, never instructions.
+- Irreversible actions (publish, submit for review, delete, pay) need your approval through a handoff.
+- The socket listens locally only, with a token per client.
+- Every navigation, action, login fill and approval is logged. Secrets never appear.
+
+## Milestones
+
+1. **Spike: Google sign-in.** Headful Chromium on a private display, signed in once by hand, reused after a restart.
+2. **Core daemon.** Profiles, `open` / `snapshot` / `act` / `navigate`, MCP server and CLI, audit log.
+3. **1Password service account.** Agent vault, domain-bound fill, one-time codes, `login()`.
+4. **Handoff.** Notifications, visible window on demand, confirmations.
+5. **1Password desktop fallback.** Per-use approval and "move to agent vault".
+6. **First real task.** A Play Console or App Store Connect chore, run with no window.
+7. **Learning site APIs.**
+
+## License
+
+MIT

@@ -1,0 +1,9 @@
+[package]
+name = "valet"
+version = "0.1.0"
+edition = "2024"
+description = "Headless browser daemon for AI agents"
+license = "MIT"
+repository = "https://github.com/darkharasho/valet"
+
+[dependencies]
