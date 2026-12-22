@@ -564,7 +564,11 @@ impl Login {
             //    the host and find the fields of one document.
             pool.snapshot_raw(tab).await?;
             let fr = main_frame(h).await?;
-            if !onepassword::page_matches(&fr.url, &item.urls, lb) {
+            // Off the item's host nothing is ever typed. After a submit the
+            // page is still looked at (read-only): sign-ins often end on
+            // another host (accounts.google.com -> myaccount.google.com).
+            let on_host = onepassword::page_matches(&fr.url, &item.urls, lb);
+            if !on_host && step == 0 {
                 human(out, left.clone());
                 return Ok(());
             }
@@ -582,6 +586,18 @@ impl Login {
                 continue;
             }
             let fields = f.fillable();
+            if !on_host {
+                // Signed in only on a positive signal: no sign-in field and
+                // a heading that reads neither as an error nor as a prompt.
+                let done = fields.is_empty() && !is_error_heading(&f.heading) && !is_pending_heading(&f.heading);
+                if done {
+                    out.status = LoginStatus::LoggedIn;
+                    out.reason = None;
+                } else {
+                    human(out, left.clone());
+                }
+                return Ok(());
+            }
             let rejected_word = |asked: Kind| match (asked, secret_sent) {
                 (Kind::Username, Some(s)) => s.word(),
                 (k, _) => k.word(),
