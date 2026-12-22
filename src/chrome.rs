@@ -139,6 +139,32 @@ pub fn check_profile_lock(profile: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Chromium's command line (after the binary).
+fn chrome_args(profile: &Path, display: Display, url: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        format!("--user-data-dir={}", profile.display()),
+        "--remote-debugging-pipe".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        // Same cookie key in every mode, whatever keyring the session has.
+        "--password-store=basic".into(),
+    ];
+    match display {
+        Display::Headless => args.push("--headless=new".into()),
+        Display::Private => args.push("--ozone-platform=wayland".into()),
+        Display::Visible => {}
+    }
+    if display != Display::Headless {
+        // --remote-debugging-pipe (unlike the TCP port used in milestone 1)
+        // turns on navigator.webdriver in a headful browser. Keep it as it
+        // was when Google sign-in was verified (false); headless mode had it
+        // on before and still does.
+        args.push("--disable-blink-features=AutomationControlled".into());
+    }
+    args.push(url.into());
+    args
+}
+
 impl Browser {
     /// Start Chromium on `profile` and connect to it over its debugging pipe.
     /// No TCP port is opened: CDP runs over fds 3 and 4 of the Chromium
@@ -146,20 +172,7 @@ impl Browser {
     pub async fn launch(profile: &Path, display: Display, url: &str) -> Result<(Self, Cdp)> {
         let chrome = chrome_binary()?;
         check_profile_lock(profile)?;
-        let mut args: Vec<String> = vec![
-            format!("--user-data-dir={}", profile.display()),
-            "--remote-debugging-pipe".into(),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            // Same cookie key in every mode, whatever keyring the session has.
-            "--password-store=basic".into(),
-        ];
-        match display {
-            Display::Headless => args.push("--headless=new".into()),
-            Display::Private => args.push("--ozone-platform=wayland".into()),
-            Display::Visible => {}
-        }
-        args.push(url.into());
+        let args = chrome_args(profile, display, url);
 
         let mut cmd = match display {
             Display::Private => {
@@ -324,6 +337,20 @@ impl Drop for Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn args_use_the_pipe_never_a_port() {
+        for d in [Display::Headless, Display::Private, Display::Visible] {
+            let a = chrome_args(Path::new("/p/x"), d, "about:blank");
+            assert!(a.iter().any(|x| x == "--remote-debugging-pipe"), "{a:?}");
+            assert!(!a.iter().any(|x| x.starts_with("--remote-debugging-port")), "{a:?}");
+            assert_eq!(a.last().unwrap(), "about:blank");
+        }
+        let private = chrome_args(Path::new("/p/x"), Display::Private, "about:blank");
+        assert!(private.contains(&"--disable-blink-features=AutomationControlled".to_string()));
+        let headless = chrome_args(Path::new("/p/x"), Display::Headless, "about:blank");
+        assert!(!headless.iter().any(|x| x.contains("AutomationControlled")));
+    }
 
     #[test]
     fn kwin_socket_unique_per_launch() {
