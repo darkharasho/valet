@@ -37,7 +37,7 @@ const ERROR_WORDS: [&str; 10] =
     ["couldn't", "can't", "wrong", "incorrect", "try again", "too many", "unusual", "verify", "blocked", "denied"];
 /// A main heading containing one of these (case-insensitive) is a
 /// challenge or a prompt still in progress, not a signed-in page.
-const PENDING_WORDS: [&str; 11] = [
+const PENDING_WORDS: [&str; 12] = [
     "verification",
     "2-step",
     "two-step",
@@ -49,6 +49,7 @@ const PENDING_WORDS: [&str; 11] = [
     "sign in",
     "signing in",
     "robot",
+    "choose an account",
 ];
 /// How long a submitted page that still shows the same fields may take
 /// to respond before Valet gives up (without calling it a rejection).
@@ -701,8 +702,14 @@ impl Login {
             // 3. Nothing to fill.
             if fields.is_empty() {
                 if step == 0 {
-                    out.status = LoginStatus::LoggedIn;
-                    out.reason = Some("no sign-in form on this page".into());
+                    // No form, but an error or a prompt (account chooser,
+                    // passkey, "verify it's you"): not signed in.
+                    if is_error_heading(&f.heading) || is_pending_heading(&f.heading) {
+                        human(out, reason_from(&f.heading, held, "the sign-in page needs attention"));
+                    } else {
+                        out.status = LoginStatus::LoggedIn;
+                        out.reason = Some("no sign-in form on this page".into());
+                    }
                     return Ok(());
                 }
                 let error = is_error_heading(&f.heading);
@@ -910,6 +917,7 @@ mod tests {
         assert!(is_pending_heading("2-Step Verification"));
         assert!(is_pending_heading("Check your phone"));
         assert!(is_pending_heading("Use your passkey"));
+        assert!(is_pending_heading("Choose an account"));
         assert!(!is_pending_heading("Welcome"));
         assert!(!is_pending_heading("Signed in as dev"));
     }
