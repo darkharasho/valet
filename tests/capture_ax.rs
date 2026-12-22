@@ -18,16 +18,13 @@ async fn capture_ax_simple() {
     common::test_home();
     let base = common::serve_html(vec![("/", HTML.to_string())]).await;
     let profile = valet::paths::profile_dir("capture-ax").unwrap();
-    let browser = Browser::launch(&profile, Display::Headless, "about:blank")
-        .await
-        .unwrap();
-    let r = run(browser.port, &base).await;
+    let (browser, cdp) = Browser::launch(&profile, Display::Headless, "about:blank").await.unwrap();
+    let r = run(cdp, &base).await;
     browser.shutdown(Duration::from_secs(5)).await;
     r.unwrap();
 }
 
-async fn run(port: u16, base: &str) -> anyhow::Result<()> {
-    let cdp = Cdp::connect(port).await?;
+async fn run(cdp: Cdp, base: &str) -> anyhow::Result<()> {
     let (target, _) = cdp.pages().await?.into_iter().next().expect("a page");
     let s = cdp.attach(&target).await?;
     cdp.call(Some(&s), "Page.enable", serde_json::json!({}))

@@ -1,10 +1,13 @@
 //! Launching Chromium for a profile in one of three display modes.
 
 use anyhow::{Context, Result, bail};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+use crate::cdp::Cdp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Display {
@@ -28,7 +31,6 @@ impl Display {
 
 pub struct Browser {
     child: Child,
-    pub port: u16,
 }
 
 /// The Chromium binary: $VALET_CHROME, else the newest Playwright Chromium.
@@ -53,17 +55,26 @@ pub fn chrome_binary() -> Result<PathBuf> {
     found.pop().context("no Chromium found; set VALET_CHROME")
 }
 
-fn free_port() -> Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+/// A pipe as (read end, write end), both close-on-exec.
+fn cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 writes two fds into the array we own.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("creating the debugging pipe");
+    }
+    // SAFETY: both fds were just created and are owned by nobody else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 impl Browser {
-    pub async fn launch(profile: &Path, display: Display, url: &str) -> Result<Self> {
+    /// Start Chromium on `profile` and connect to it over its debugging pipe.
+    /// No TCP port is opened: CDP runs over fds 3 and 4 of the Chromium
+    /// process, which only Valet holds the other ends of.
+    pub async fn launch(profile: &Path, display: Display, url: &str) -> Result<(Self, Cdp)> {
         let chrome = chrome_binary()?;
-        let port = free_port()?;
         let mut args: Vec<String> = vec![
             format!("--user-data-dir={}", profile.display()),
-            format!("--remote-debugging-port={port}"),
+            "--remote-debugging-pipe".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             // Same cookie key in every mode, whatever keyring the session has.
@@ -79,14 +90,15 @@ impl Browser {
         let mut cmd = match display {
             Display::Private => {
                 // Private D-Bus + virtual KWin; Chromium runs inside it and
-                // KWin goes away with it.
+                // KWin goes away with it. dbus-run-session and sh pass fds
+                // 3 and 4 through to Chromium; KWin gets neither.
                 let sock = format!("valet-{}", std::process::id());
                 let quoted: Vec<String> = std::iter::once(chrome.display().to_string())
                     .chain(args)
                     .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
                     .collect();
                 let script = format!(
-                    "kwin_wayland --virtual --no-lockscreen --socket {sock} --width 1280 --height 900 >/dev/null 2>&1 & K=$!; \
+                    "kwin_wayland --virtual --no-lockscreen --socket {sock} --width 1280 --height 900 >/dev/null 2>&1 3<&- 4>&- & K=$!; \
                      trap 'kill $K 2>/dev/null' EXIT; trap 'exit 143' TERM INT; \
                      for i in $(seq 100); do [ -S \"$XDG_RUNTIME_DIR/{sock}\" ] && break; sleep 0.1; done; \
                      WAYLAND_DISPLAY={sock} {}",
@@ -102,19 +114,44 @@ impl Browser {
                 c
             }
         };
-        cmd.stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
-        let child = cmd.spawn().context("starting Chromium")?;
-        let browser = Browser { child, port };
-
-        // Wait for the debugging endpoint.
-        let start = Instant::now();
-        while crate::cdp::browser_ws_url(port).await.is_err() {
-            if start.elapsed() > Duration::from_secs(30) {
-                bail!("Chromium ({}) didn't open its debugging port", display.name());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        // Chromium reads commands from fd 3 and writes replies to fd 4.
+        let (cmd_read, cmd_write) = cloexec_pipe()?;
+        let (resp_read, resp_write) = cloexec_pipe()?;
+        let (child_in, child_out) = (cmd_read.as_raw_fd(), resp_write.as_raw_fd());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                // Copy both ends above 4 first so neither dup2 clobbers the
+                // other; dup2 onto 3 and 4 clears close-on-exec there.
+                let a = libc::fcntl(child_in, libc::F_DUPFD_CLOEXEC, 10);
+                let b = libc::fcntl(child_out, libc::F_DUPFD_CLOEXEC, 10);
+                if a < 0 || b < 0 || libc::dup2(a, 3) < 0 || libc::dup2(b, 4) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
-        Ok(browser)
+        let child = cmd.spawn().context("starting Chromium")?;
+        // Only Chromium may hold its ends, so closing ours means EOF for it.
+        drop(cmd_read);
+        drop(resp_write);
+        let browser = Browser { child };
+        let cdp = Cdp::from_pipe(cmd_write, resp_read)?;
+
+        // Ready once it answers on the pipe.
+        let ready = tokio::time::timeout(Duration::from_secs(30), cdp.call(None, "Browser.getVersion", serde_json::json!({}))).await;
+        match ready {
+            Ok(Ok(_)) => Ok((browser, cdp)),
+            Ok(Err(e)) => {
+                browser.shutdown(Duration::from_millis(200)).await;
+                bail!("Chromium ({}) closed its debugging pipe during launch: {e}", display.name())
+            }
+            Err(_) => {
+                browser.shutdown(Duration::from_millis(200)).await;
+                bail!("Chromium ({}) didn't answer on its debugging pipe", display.name())
+            }
+        }
     }
 
     /// The child's pid (the `dbus-run-session` wrapper in Private mode).

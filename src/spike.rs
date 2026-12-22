@@ -1,7 +1,6 @@
 //! Milestone 1 spike: can a Valet-controlled Chromium sign in to Google once
 //! by hand, and stay signed in after a restart in private and headless modes?
 
-use crate::cdp::Cdp;
 use crate::chrome::{Browser, Display};
 use crate::paths::profile_dir;
 use anyhow::{Context, Result};
@@ -13,14 +12,13 @@ const SIGNIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmyaccount.google.com%2F";
 const CHECK_URL: &str = "https://myaccount.google.com/";
 
-/// Open a visible window for the user to sign in. The DevTools port is open
+/// Open a visible window for the user to sign in. The DevTools pipe is open
 /// the whole time, as it would be in Valet, but no page domains are enabled.
 pub async fn signin(profile: &str) -> Result<()> {
     let dir = profile_dir(profile)?;
     println!("Opening a window on profile '{profile}' ({}).", dir.display());
     println!("Sign in to Google there. The window closes itself once you reach your Google Account page.");
-    let mut browser = Browser::launch(&dir, Display::Visible, SIGNIN_URL).await?;
-    let cdp = Cdp::connect(browser.port).await?;
+    let (mut browser, cdp) = Browser::launch(&dir, Display::Visible, SIGNIN_URL).await?;
 
     let start = Instant::now();
     let outcome = loop {
@@ -69,11 +67,9 @@ pub async fn check(profile: &str, modes: &[Display]) -> Result<bool> {
 }
 
 async fn check_one(dir: &std::path::Path, mode: Display, out: &std::path::Path) -> Result<Value> {
-    let browser = Browser::launch(dir, mode, "about:blank").await?;
+    let (browser, cdp) = Browser::launch(dir, mode, "about:blank").await?;
     let result = async {
-        eprintln!("[{}] launched, port {}", mode.name(), browser.port);
-        let cdp = Cdp::connect(browser.port).await?;
-        eprintln!("[{}] connected", mode.name());
+        eprintln!("[{}] launched and connected", mode.name());
         let (target, _) = cdp.pages().await?.into_iter().next().context("no page target")?;
         let s = cdp.attach(&target).await?;
         cdp.call(Some(&s), "Page.enable", json!({})).await?;

@@ -11,14 +11,13 @@ async fn page_load_event_arrives() {
     common::test_home();
     let base = common::serve_html(vec![("/", "<html><body>hi</body></html>".to_string())]).await;
     let profile = valet::paths::profile_dir("cdp-events").unwrap();
-    let browser = Browser::launch(&profile, Display::Headless, "about:blank").await.unwrap();
-    let result = run(browser.port, &base).await;
+    let (browser, cdp) = Browser::launch(&profile, Display::Headless, "about:blank").await.unwrap();
+    let result = run(cdp, &base).await;
     browser.shutdown(Duration::from_secs(5)).await;
     result.unwrap();
 }
 
-async fn run(port: u16, base: &str) -> anyhow::Result<()> {
-    let cdp = Cdp::connect(port).await?;
+async fn run(cdp: Cdp, base: &str) -> anyhow::Result<()> {
     assert!(!cdp.closed());
     let (target, _) = cdp.pages().await?.into_iter().next().expect("a page");
     let session = cdp.attach(&target).await?;

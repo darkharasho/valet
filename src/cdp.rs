@@ -1,16 +1,19 @@
-//! Minimal Chrome DevTools Protocol client: one browser-level websocket,
-//! flattened sessions for pages, request/response matching by id.
+//! Minimal Chrome DevTools Protocol client over Chromium's
+//! `--remote-debugging-pipe` (no TCP port): flattened sessions for pages,
+//! request/response matching by id.
+//!
+//! Wire format: JSON messages terminated by a NUL byte. Chromium reads
+//! commands from its fd 3 and writes responses and events to its fd 4.
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::unix::pipe;
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
@@ -31,22 +34,24 @@ pub struct Cdp {
 }
 
 impl Cdp {
-    /// Connect to the browser endpoint advertised on the debugging port.
-    pub async fn connect(port: u16) -> Result<Self> {
-        let url = browser_ws_url(port).await?;
-        let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
-            .await
-            .context("connecting to the DevTools websocket")?;
-        let (mut sink, mut stream) = ws.split();
+    /// Talk to Chromium over its debugging pipe: `to_browser` is the write
+    /// end of the pipe Chromium reads as fd 3, `from_browser` the read end of
+    /// the pipe it writes as fd 4.
+    pub fn from_pipe(to_browser: OwnedFd, from_browser: OwnedFd) -> Result<Self> {
+        let mut sink = pipe::Sender::from_owned_fd(to_browser).context("debugging pipe (write end)")?;
+        let mut stream = pipe::Receiver::from_owned_fd(from_browser).context("debugging pipe (read end)")?;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             while let Some(text) = rx.recv().await {
-                if sink.send(Message::Text(text.into())).await.is_err() {
+                let mut msg = text.into_bytes();
+                msg.push(0);
+                if sink.write_all(&msg).await.is_err() {
                     break;
                 }
             }
+            // Dropping `sink` closes the pipe; Chromium exits when it sees that.
         });
 
         let reader_pending = pending.clone();
@@ -55,30 +60,49 @@ impl Cdp {
         let closed = Arc::new(AtomicBool::new(false));
         let reader_closed = closed.clone();
         tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                let Message::Text(text) = msg else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                // Events have no id.
-                let Some(id) = v.get("id").and_then(Value::as_u64) else {
-                    if let Some(method) = v.get("method").and_then(Value::as_str) {
-                        // No receivers is fine; lagging receivers skip.
-                        let _ = reader_events.send(Event {
-                            method: method.to_owned(),
-                            session: v.get("sessionId").and_then(Value::as_str).map(str::to_owned),
-                            params: v.get("params").cloned().unwrap_or(Value::Null),
-                        });
-                    }
-                    continue;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let n = match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
                 };
-                if let Some(waiter) = reader_pending.lock().await.remove(&id) {
-                    let res = match v.get("error") {
-                        Some(e) => Err(anyhow!("CDP error: {e}")),
-                        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                let scan_from = buf.len();
+                buf.extend_from_slice(&chunk[..n]);
+                let mut start = 0;
+                let mut i = scan_from;
+                while let Some(off) = buf[i..].iter().position(|&b| b == 0) {
+                    let end = i + off;
+                    let msg = &buf[start..end];
+                    start = end + 1;
+                    i = start;
+                    let Ok(v) = serde_json::from_slice::<Value>(msg) else { continue };
+                    // Events have no id.
+                    let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                        if let Some(method) = v.get("method").and_then(Value::as_str) {
+                            // No receivers is fine; lagging receivers skip.
+                            let _ = reader_events.send(Event {
+                                method: method.to_owned(),
+                                session: v.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                                params: v.get("params").cloned().unwrap_or(Value::Null),
+                            });
+                        }
+                        continue;
                     };
-                    let _ = waiter.send(res);
+                    if let Some(waiter) = reader_pending.lock().await.remove(&id) {
+                        let res = match v.get("error") {
+                            Some(e) => Err(anyhow!("CDP error: {e}")),
+                            None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                        };
+                        let _ = waiter.send(res);
+                    }
+                }
+                buf.drain(..start);
+                if buf.len() > 512 * 1024 * 1024 {
+                    break; // a runaway message; treat the pipe as broken
                 }
             }
-            // Socket closed: fail everyone still waiting.
+            // Pipe closed: fail everyone still waiting.
             reader_closed.store(true, Ordering::SeqCst);
             for (_, w) in reader_pending.lock().await.drain() {
                 let _ = w.send(Err(anyhow!("DevTools connection closed")));
@@ -93,7 +117,7 @@ impl Cdp {
         self.events.subscribe()
     }
 
-    /// True once the websocket reader has ended.
+    /// True once the pipe reader has ended.
     pub fn closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
@@ -111,7 +135,7 @@ impl Cdp {
         let (otx, orx) = oneshot::channel();
         self.pending.lock().await.insert(id, otx);
         self.tx.send(msg.to_string()).map_err(|_| anyhow!("DevTools connection closed"))?;
-        // Poll so a dead socket fails fast instead of waiting out the timeout
+        // Poll so a dead pipe fails fast instead of waiting out the timeout
         // (the reader may have drained `pending` just before we inserted).
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         tokio::pin!(orx);
@@ -155,45 +179,5 @@ impl Cdp {
                 )
             })
             .collect())
-    }
-}
-
-/// Read webSocketDebuggerUrl from http://127.0.0.1:<port>/json/version.
-pub async fn browser_ws_url(port: u16) -> Result<String> {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
-    // Chrome builds the websocket URL from the Host header, so include the port.
-    let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).await?;
-    // Chrome may keep the connection open, so read by Content-Length.
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let n = s.read(&mut chunk).await?;
-            if n == 0 {
-                bail!("connection closed before the full response");
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&buf).into_owned();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
-                let len = head
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
-                    })
-                    .context("no Content-Length")?;
-                if body.len() >= len {
-                    return Ok(body[..len].to_owned());
-                }
-            }
-        }
-    })
-    .await
-    .context("/json/version timed out")??;
-    let v: Value = serde_json::from_str(body.trim())?;
-    match v["webSocketDebuggerUrl"].as_str() {
-        Some(u) => Ok(u.to_owned()),
-        None => bail!("no webSocketDebuggerUrl in /json/version"),
     }
 }

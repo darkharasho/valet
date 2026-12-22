@@ -252,14 +252,8 @@ impl BrowserPool {
             self.drop_browser(profile, &e.cdp).await;
         }
         let dir = crate::paths::profile_dir(profile)?;
-        let browser = Browser::launch(&dir, self.display, "about:blank").await?;
-        let cdp = match Cdp::connect(browser.port).await {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                browser.shutdown(Duration::from_millis(200)).await;
-                return Err(e);
-            }
-        };
+        let (browser, cdp) = Browser::launch(&dir, self.display, "about:blank").await?;
+        let cdp = Arc::new(cdp);
         let ua = if self.display == Display::Headless {
             cdp.call(None, "Browser.getVersion", json!({}))
                 .await
