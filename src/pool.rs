@@ -663,17 +663,26 @@ impl BrowserPool {
     /// Find or create a page and register it. Caller holds the profile lock.
     async fn create_tab(&self, profile: &str, entry: &Arc<Entry>, fresh: bool) -> Result<String> {
         let target = if fresh {
-            // Adopt the page the browser started with.
+            // Adopt the page the browser started with (`about:blank`), and
+            // close anything else it opened, so a new browser starts clean.
             let end = Instant::now() + Duration::from_secs(5);
-            loop {
-                if let Some((t, _)) = entry.cdp.pages().await?.into_iter().next() {
-                    break t;
+            let (start, others) = loop {
+                let pages = entry.cdp.pages().await?;
+                let blank = pages.iter().position(|(_, u)| u == "about:blank");
+                if let Some(i) = blank.or_else(|| (Instant::now() >= end).then_some(0)).filter(|&i| i < pages.len()) {
+                    let start = pages[i].0.clone();
+                    let others: Vec<String> = pages.into_iter().map(|(t, _)| t).filter(|t| *t != start).collect();
+                    break (start, others);
                 }
                 if Instant::now() >= end {
                     bail!("the new browser has no page");
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            for t in others {
+                let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": t })).await;
             }
+            start
         } else {
             let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
             r["targetId"].as_str().context("no targetId")?.to_owned()

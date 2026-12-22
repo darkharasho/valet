@@ -24,7 +24,9 @@ Valet is for the tasks `curl` can't do: JavaScript-heavy consoles like App Store
 - Sessions that persist, so 2FA handoffs are rare.
 - Pages exposed as accessibility-tree snapshots, not screenshots.
 
-**Non-goals:** a new rendering engine (Chromium renders), a browser for humans to browse in, replacing official APIs, or defeating bot detection on sites that forbid automation.
+**Non-goals:** a new rendering engine (Chromium renders), a browser for humans to browse in, replacing official APIs, or solving CAPTCHAs.
+
+Valet presents as an ordinary Chrome: it hides the automation flag (`navigator.webdriver`) and the headless user agent, and every launch starts with a clean set of tabs. CAPTCHAs and sign-in checks go to a human through the handoff.
 
 ## Architecture
 

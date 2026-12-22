@@ -123,6 +123,28 @@ fn chromium_alive(pid: i32) -> bool {
 
 /// Fail if another Chromium has the profile open; remove a stale lock.
 /// Chromium's `SingletonLock` is a symlink to `<hostname>-<pid>`.
+/// Forget the tabs the profile had open last time, so a launch starts with
+/// only its start page. Old pages would otherwise load again, signed in,
+/// before anyone asked for them. Site data (cookies, storage) is untouched.
+pub fn clear_last_session(profile: &Path) -> Result<()> {
+    let default = profile.join("Default");
+    match std::fs::remove_dir_all(default.join("Sessions")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("clearing the profile's last session");
+        }
+        _ => {}
+    }
+    for old in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
+        match std::fs::remove_file(default.join(old)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).context("clearing the profile's last session");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn check_profile_lock(profile: &Path) -> Result<()> {
     let lock = profile.join("SingletonLock");
     let Ok(target) = std::fs::read_link(&lock) else { return Ok(()) };
@@ -154,13 +176,9 @@ fn chrome_args(profile: &Path, display: Display, url: &str) -> Vec<String> {
         Display::Private => args.push("--ozone-platform=wayland".into()),
         Display::Visible => {}
     }
-    if display != Display::Headless {
-        // --remote-debugging-pipe (unlike the TCP port used in milestone 1)
-        // turns on navigator.webdriver in a headful browser. Keep it as it
-        // was when Google sign-in was verified (false); headless mode had it
-        // on before and still does.
-        args.push("--disable-blink-features=AutomationControlled".into());
-    }
+    // Present as an ordinary browser: no navigator.webdriver in any mode
+    // (the debugging pipe would otherwise turn it on). Owner's decision.
+    args.push("--disable-blink-features=AutomationControlled".into());
     args.push(url.into());
     args
 }
@@ -172,6 +190,7 @@ impl Browser {
     pub async fn launch(profile: &Path, display: Display, url: &str) -> Result<(Self, Cdp)> {
         let chrome = chrome_binary()?;
         check_profile_lock(profile)?;
+        clear_last_session(profile)?;
         let args = chrome_args(profile, display, url);
 
         let mut cmd = match display {
@@ -354,10 +373,35 @@ mod tests {
             assert!(!a.iter().any(|x| x.starts_with("--remote-debugging-port")), "{a:?}");
             assert_eq!(a.last().unwrap(), "about:blank");
         }
-        let private = chrome_args(Path::new("/p/x"), Display::Private, "about:blank");
-        assert!(private.contains(&"--disable-blink-features=AutomationControlled".to_string()));
-        let headless = chrome_args(Path::new("/p/x"), Display::Headless, "about:blank");
-        assert!(!headless.iter().any(|x| x.contains("AutomationControlled")));
+    }
+
+    #[test]
+    fn automation_hidden_in_every_mode() {
+        for d in [Display::Headless, Display::Private, Display::Visible] {
+            let a = chrome_args(Path::new("/p/x"), d, "about:blank");
+            assert!(a.contains(&"--disable-blink-features=AutomationControlled".to_string()), "{d:?}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn last_session_is_cleared_site_data_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let default = t.path().join("Default");
+        std::fs::create_dir_all(default.join("Sessions")).unwrap();
+        std::fs::write(default.join("Sessions/Session_1"), "x").unwrap();
+        std::fs::write(default.join("Sessions/Tabs_1"), "x").unwrap();
+        std::fs::create_dir_all(default.join("Session Storage")).unwrap();
+        std::fs::write(default.join("Session Storage/000003.log"), "x").unwrap();
+        for old in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
+            std::fs::write(default.join(old), "x").unwrap();
+        }
+        clear_last_session(t.path()).unwrap();
+        assert!(!default.join("Sessions").exists());
+        for old in ["Current Session", "Current Tabs", "Last Session", "Last Tabs"] {
+            assert!(!default.join(old).exists(), "{old}");
+        }
+        assert!(default.join("Session Storage/000003.log").exists(), "site data must stay");
+        clear_last_session(Path::new("/nonexistent/profile")).unwrap();
     }
 
     #[test]

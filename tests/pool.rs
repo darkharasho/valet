@@ -80,6 +80,11 @@ async fn ua_not_headless() {
         let ua = v["result"]["value"].as_str().unwrap().to_owned();
         assert!(!ua.contains("HeadlessChrome"), "{ua}");
         assert!(ua.contains("Chrome/"), "{ua}");
+        let wd = h
+            .cdp
+            .call(Some(&h.session), "Runtime.evaluate", json!({"expression": "navigator.webdriver", "returnByValue": true}))
+            .await?;
+        assert_eq!(wd["result"]["value"], json!(false), "automation must be hidden");
         Ok(())
     }
     .await;
@@ -512,5 +517,35 @@ async fn failed_open_leaves_no_tab() {
     }
     .await;
     pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn relaunched_profile_starts_with_one_tab() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let first = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        first.open("pool-clean", &format!("{base}/a")).await?;
+        first.open("pool-clean", &format!("{base}/b")).await?;
+        Ok(())
+    }
+    .await;
+    first.shutdown().await;
+    r.unwrap();
+
+    let second = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        let t = second.open("pool-clean", "about:blank").await?;
+        let tabs: Vec<_> = second.tabs().await?.into_iter().filter(|t| t.profile == "pool-clean").collect();
+        assert_eq!(tabs.len(), 1, "old pages came back: {:?}", tabs.iter().map(|t| &t.url).collect::<Vec<_>>());
+        assert_eq!(tabs[0].tab, t.tab);
+        Ok(())
+    }
+    .await;
+    second.shutdown().await;
     r.unwrap();
 }
