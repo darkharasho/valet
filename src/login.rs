@@ -117,6 +117,9 @@ struct Fields {
     passwords: i64,
     /// Chosen fields whose value is empty (a filled field cleared = rejected).
     empties: i64,
+    /// Empty sign-in fields that are laid out but not usable yet (disabled,
+    /// read-only or fully transparent): the page is still getting ready.
+    pending: i64,
     heading: String,
 }
 
@@ -223,6 +226,19 @@ const DETECT_JS: &str = r#"(() => {
     const k = kind(el);
     if (k) found[k].push(el);
   }
+  // Laid out, but held back only by disabled / read-only / opacity 0.
+  const laidOut = el => {
+    if (el.closest('[aria-hidden="true"]')) return false;
+    if (el.checkVisibility && !el.checkVisibility({ checkVisibilityCSS: true })) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility !== 'visible') return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2 && r.right + scrollX > 0 && r.bottom + scrollY > 0;
+  };
+  let pending = 0;
+  for (const el of inputs) {
+    if (!shown(el) && el.value === '' && laidOut(el) && kind(el)) pending++;
+  }
   const vis = e => !e.checkVisibility || e.checkVisibility({ checkVisibilityCSS: true });
   let heading = '';
   for (const sel of ['h1,[role=heading][aria-level="1"]', 'h2,[role=heading][aria-level="2"]', '[role=heading],h3']) {
@@ -273,6 +289,7 @@ const DETECT_JS: &str = r#"(() => {
     username, password, otp, submit,
     passwords: found.password.filter(e => !form || e.form === form).length,
     empties: [username, password, otp].filter(e => e && e.value === '').length,
+    pending,
     heading: heading.replace(/\s+/g, ' ').trim().slice(0, 400),
   };
 })()"#;
@@ -292,6 +309,46 @@ const WATCH_READ_JS: &str = r#"(() => {
   const s = globalThis.__valetWatch;
   return s ? [s.submits, s.muts, performance.now() - s.last] : null;
 })()"#;
+
+/// The watcher's (submits, mutations, ms since the last of either).
+async fn watch_read(h: &TabHandle, ctx: i64) -> Option<(f64, f64, f64)> {
+    let v = eval_in(h, ctx, WATCH_READ_JS, true).await.ok()?;
+    let a = v["value"].as_array()?;
+    if a.len() != 3 {
+        return None;
+    }
+    Some((a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?))
+}
+
+/// A page with nothing to fill right after a submit may still be
+/// rendering: look again until the DOM has been quiet for QUIET_FOR with no
+/// field held back (disabled, transparent), or RESPOND_MAX passes. `None`
+/// when the document changed meanwhile.
+async fn settle_fields(h: &TabHandle, ctx: i64, loader: &str, mut f: Fields) -> Result<Option<Fields>> {
+    let watching = eval_in(h, ctx, WATCH_JS, true).await.is_ok();
+    let started = Instant::now();
+    loop {
+        if !f.fillable().is_empty() {
+            return Ok(Some(f));
+        }
+        let idle = match watching {
+            true => watch_read(h, ctx).await.map(|(_, _, i)| Duration::from_millis(i as u64)),
+            false => None,
+        }
+        .unwrap_or_else(|| started.elapsed());
+        if (f.pending == 0 && idle >= QUIET_FOR) || started.elapsed() >= RESPOND_MAX {
+            return Ok(Some(f));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if main_frame(h).await?.loader != loader {
+            return Ok(None);
+        }
+        f = match detect(h, ctx).await {
+            Ok(g) => g,
+            Err(_) => return Ok(None),
+        };
+    }
+}
 
 /// A fresh isolated world in the main frame; its execution context id.
 async fn isolated_world(h: &TabHandle, frame: &str) -> Result<i64> {
@@ -333,6 +390,7 @@ async fn detect(h: &TabHandle, ctx: i64) -> Result<Fields> {
             match name {
                 "passwords" => f.passwords = v["value"].as_i64().unwrap_or(0),
                 "empties" => f.empties = v["value"].as_i64().unwrap_or(0),
+                "pending" => f.pending = v["value"].as_i64().unwrap_or(0),
                 "heading" => f.heading = v["value"].as_str().unwrap_or_default().to_owned(),
                 "username" | "password" | "otp" | "submit" => {
                     let Some(oid) = v["objectId"].as_str() else { continue };
@@ -627,7 +685,7 @@ impl Login {
                 return Ok(());
             }
             let ctx = isolated_world(h, &fr.id).await?;
-            let f = detect(h, ctx).await?;
+            let mut f = detect(h, ctx).await?;
             let again = main_frame(h).await?;
             if again.loader != fr.loader || pool.verify_document(tab, h).await.is_err() {
                 // Nothing typed in this step yet: look again.
@@ -639,6 +697,17 @@ impl Login {
                 crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
                 continue;
             }
+            // Nothing to fill after a submit (or fields not ready yet): give
+            // the page time to finish rendering before deciding.
+            if f.fillable().is_empty() && (step > 0 || f.pending > 0) {
+                match settle_fields(h, ctx, &fr.loader, f).await? {
+                    Some(g) => f = g,
+                    None => {
+                        crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
+                        continue;
+                    }
+                }
+            }
             let fields = f.fillable();
             // The page moved on from the last submit: what was typed then
             // was taken by the page.
@@ -648,7 +717,9 @@ impl Login {
             if !on_host {
                 // Signed in only on a positive signal: no sign-in field and
                 // a heading that reads neither as an error nor as a prompt.
-                let done = fields.is_empty() && !is_error_heading(&f.heading) && !is_pending_heading(&f.heading);
+                let done = fields.is_empty()
+                    && f.pending == 0
+                    && !is_error_heading(&f.heading) && !is_pending_heading(&f.heading);
                 if done {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = None;
@@ -713,7 +784,11 @@ impl Login {
                     return Ok(());
                 }
                 let error = is_error_heading(&f.heading);
-                if !filled_at.contains(&host_path(&fr.url)) && !error && !is_pending_heading(&f.heading) {
+                if !filled_at.contains(&host_path(&fr.url))
+                    && !error
+                    && f.pending == 0
+                    && !is_pending_heading(&f.heading)
+                {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = None;
                     return Ok(());
@@ -859,13 +934,7 @@ impl Login {
         let started = Instant::now();
         let mut acted = true;
         loop {
-            let Ok(v) = eval_in(h, ctx, WATCH_READ_JS, true).await else { break };
-            let a = v["value"].as_array().cloned().unwrap_or_default();
-            if a.len() != 3 {
-                break;
-            }
-            let (subs, muts, idle) =
-                (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0), a[2].as_f64().unwrap_or(0.0));
+            let Some((subs, muts, idle)) = watch_read(h, ctx).await else { break };
             acted = subs > 0.0 || muts > 0.0;
             if idle >= QUIET_FOR.as_millis() as f64 || started.elapsed() >= QUIET_MAX {
                 break;
