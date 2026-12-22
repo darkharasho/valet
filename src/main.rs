@@ -1,6 +1,4 @@
-mod cdp;
-mod chrome;
-mod spike;
+use valet::{chrome, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
 

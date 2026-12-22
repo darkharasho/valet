@@ -2,7 +2,8 @@
 //! by hand, and stay signed in after a restart in private and headless modes?
 
 use crate::cdp::Cdp;
-use crate::chrome::{Browser, Display, profile_dir};
+use crate::chrome::{Browser, Display};
+use crate::paths::profile_dir;
 use anyhow::{Context, Result};
 use base64::Engine;
 use serde_json::{Value, json};

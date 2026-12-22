@@ -1,7 +1,6 @@
 //! Launching Chromium for a profile in one of three display modes.
 
 use anyhow::{Context, Result, bail};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,7 +36,7 @@ pub fn chrome_binary() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("VALET_CHROME") {
         return Ok(PathBuf::from(p));
     }
-    let base = home().join(".cache/ms-playwright");
+    let base = crate::paths::home().join(".cache/ms-playwright");
     let mut found: Vec<PathBuf> = std::fs::read_dir(&base)
         .with_context(|| format!("no {} (set VALET_CHROME)", base.display()))?
         .flatten()
@@ -52,18 +51,6 @@ pub fn chrome_binary() -> Result<PathBuf> {
         .collect();
     found.sort();
     found.pop().context("no Chromium found; set VALET_CHROME")
-}
-
-pub fn profile_dir(name: &str) -> Result<PathBuf> {
-    let dir = home().join(".local/share/valet/profiles").join(name);
-    std::fs::create_dir_all(&dir)?;
-    // Cookies use the "basic" store, so the folder itself must be private.
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
-}
-
-fn home() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
 fn free_port() -> Result<u16> {
