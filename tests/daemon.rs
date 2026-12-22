@@ -274,12 +274,28 @@ async fn oversized_line_rejected() {
     d.stop(&token).await;
 }
 
+/// Sends `shutdown` to whatever daemon answers on the socket, on drop.
+struct ShutdownOnDrop(PathBuf, String);
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        use std::io::{BufRead, Write};
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&self.0) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+            let line = json!({"id": 1, "token": self.1, "method": "shutdown", "params": {}});
+            let _ = writeln!(s, "{line}");
+            let _ = std::io::BufReader::new(s).read_line(&mut String::new());
+        }
+    }
+}
+
 #[tokio::test]
 async fn connect_or_start_spawns_daemon() {
     let token = new_client("cs-client");
     let sock = valet::paths::socket_path();
     assert!(UnixStream::connect(&sock).await.is_err());
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_valet"));
+    // Stops the spawned daemon even if an assertion below fails.
+    let _guard = ShutdownOnDrop(sock.clone(), token.clone());
     let mut c = Client::connect_or_start_with(&exe, token.clone()).await.unwrap();
     assert_eq!(c.call("ping", json!({})).await.unwrap()["version"], env!("CARGO_PKG_VERSION"));
     // A second connect reuses the running daemon.
@@ -353,4 +369,85 @@ async fn shutdown_leaves_a_newer_daemons_socket() {
     task.await.unwrap().unwrap();
     assert!(sock.exists(), "a socket that is not ours must survive shutdown");
     assert_eq!(std::fs::metadata(&sock).unwrap().len(), ino.len());
+}
+
+/// Processes whose command line mentions `needle` (skipping ourselves).
+fn pids_mentioning(needle: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let mut out = vec![];
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if pid == me {
+            continue;
+        }
+        if let Ok(c) = std::fs::read(format!("/proc/{pid}/cmdline"))
+            && String::from_utf8_lossy(&c).contains(needle)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// SIGKILLs the listed pids on drop, so a failed assertion leaves nothing behind.
+struct KillOnDrop(Vec<u32>, String);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let mut pids = self.0.clone();
+        pids.extend(pids_mentioning(&self.1));
+        for p in pids {
+            // SAFETY: plain kill(2).
+            unsafe { libc::kill(p as i32, libc::SIGKILL) };
+        }
+    }
+}
+
+#[tokio::test]
+async fn killed_daemon_leaves_no_chromium() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let home_s = home.path().to_str().unwrap().to_owned();
+    let exe = env!("CARGO_BIN_EXE_valet");
+    let run = |args: &[&str], token: Option<&str>| {
+        let mut c = std::process::Command::new(exe);
+        c.args(args).env("VALET_HOME", &home_s).env("VALET_DISPLAY", "headless").env_remove("VALET_TOKEN");
+        if let Some(t) = token {
+            c.env("VALET_TOKEN", t);
+        }
+        c.output().unwrap()
+    };
+    let token = String::from_utf8(run(&["client", "add", "kill-test"], None).stdout).unwrap().trim().to_owned();
+    let mut daemon = std::process::Command::new(exe)
+        .arg("serve")
+        .env("VALET_HOME", &home_s)
+        .env("VALET_DISPLAY", "headless")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = KillOnDrop(vec![daemon.id()], home_s.clone());
+    let sock = home.path().join("runtime/valet.sock");
+    for _ in 0..100 {
+        if UnixStream::connect(&sock).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let o = run(&["open", "kill-test", "about:blank"], Some(&token));
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let chromes = pids_mentioning(&home_s).into_iter().filter(|p| *p != daemon.id()).collect::<Vec<_>>();
+    assert!(!chromes.is_empty(), "no Chromium running for the profile");
+    guard.0.extend(&chromes);
+    // SAFETY: plain kill(2) on our child.
+    unsafe { libc::kill(daemon.id() as i32, libc::SIGKILL) };
+    daemon.wait().unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut left = pids_mentioning(&home_s);
+    while !left.is_empty() && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        left = pids_mentioning(&home_s);
+    }
+    assert!(left.is_empty(), "Chromium outlived the killed daemon: {left:?}");
 }

@@ -382,3 +382,78 @@ async fn same_url_reload_invalidates_refs() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map(|s| !matches!(s[s.rfind(')').unwrap() + 2..].chars().next(), Some('Z' | 'X')))
+        .unwrap_or(false)
+}
+
+/// Kills a process group on drop (cleanup when an assertion fails).
+struct KillGroup(Option<u32>);
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{p}")]).status();
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropped_pool_kills_chromium() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let pool = BrowserPool::new(Display::Headless);
+    pool.open("pool-drop", "about:blank").await.unwrap();
+    let pid = pool.browser_pid("pool-drop").expect("pid");
+    let _cleanup = KillGroup(Some(pid));
+    drop(pool);
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while alive(pid) && std::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!alive(pid), "Chromium {pid} outlived its pool");
+}
+
+#[tokio::test]
+async fn profile_in_use_is_reported() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let first = BrowserPool::new(Display::Headless);
+    let second = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        first.open("pool-inuse", "about:blank").await?;
+        let pid = first.browser_pid("pool-inuse").expect("pid");
+        let started = std::time::Instant::now();
+        let e = second.open("pool-inuse", "about:blank").await.unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(10), "slow: {e}");
+        assert_eq!(e, format!("profile_in_use: pid {pid} (close it or run valet stop)"));
+        Ok(())
+    }
+    .await;
+    second.shutdown().await;
+    first.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn stale_profile_lock_is_removed() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let dir = valet::paths::profile_dir("pool-stale-lock").unwrap();
+    let mut dead = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    std::os::unix::fs::symlink(format!("{}-{dead_pid}", host.trim()), dir.join("SingletonLock")).unwrap();
+    let pool = BrowserPool::new(Display::Headless);
+    let r = pool.open("pool-stale-lock", "about:blank").await;
+    pool.shutdown().await;
+    r.unwrap();
+}

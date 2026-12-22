@@ -31,6 +31,8 @@ impl Display {
 
 pub struct Browser {
     child: Child,
+    /// Set once the child has been waited for; its pid may be reused after.
+    reaped: bool,
 }
 
 /// The Chromium binary: $VALET_CHROME, else the newest Playwright Chromium.
@@ -66,12 +68,55 @@ fn cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most buf.len() bytes into our buffer.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+/// True if `pid` is a live (non-zombie) process that looks like Chromium.
+fn chromium_alive(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let state = stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next()).unwrap_or("");
+    if state == "Z" || state == "X" {
+        return false;
+    }
+    match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(c) => String::from_utf8_lossy(&c).to_lowercase().contains("chrom"),
+        // Can't tell what it is: assume the lock is held.
+        Err(_) => true,
+    }
+}
+
+/// Fail if another Chromium has the profile open; remove a stale lock.
+/// Chromium's `SingletonLock` is a symlink to `<hostname>-<pid>`.
+pub fn check_profile_lock(profile: &Path) -> Result<()> {
+    let lock = profile.join("SingletonLock");
+    let Ok(target) = std::fs::read_link(&lock) else { return Ok(()) };
+    let target = target.to_string_lossy().into_owned();
+    let Some((host, pid)) = target.rsplit_once('-') else { return Ok(()) };
+    let Ok(pid) = pid.parse::<i32>() else { return Ok(()) };
+    if host != hostname() {
+        bail!("profile_in_use: pid {pid} on host {host} (close it or run valet stop there)");
+    }
+    if chromium_alive(pid) {
+        bail!("profile_in_use: pid {pid} (close it or run valet stop)");
+    }
+    std::fs::remove_file(&lock).with_context(|| format!("removing stale {}", lock.display()))?;
+    Ok(())
+}
+
 impl Browser {
     /// Start Chromium on `profile` and connect to it over its debugging pipe.
     /// No TCP port is opened: CDP runs over fds 3 and 4 of the Chromium
     /// process, which only Valet holds the other ends of.
     pub async fn launch(profile: &Path, display: Display, url: &str) -> Result<(Self, Cdp)> {
         let chrome = chrome_binary()?;
+        check_profile_lock(profile)?;
         let mut args: Vec<String> = vec![
             format!("--user-data-dir={}", profile.display()),
             "--remote-debugging-pipe".into(),
@@ -136,19 +181,35 @@ impl Browser {
         // Only Chromium may hold its ends, so closing ours means EOF for it.
         drop(cmd_read);
         drop(resp_write);
-        let browser = Browser { child };
+        let browser = Browser { child, reaped: false };
         let cdp = Cdp::from_pipe(cmd_write, resp_read)?;
 
         // Ready once it answers on the pipe.
-        let ready = tokio::time::timeout(Duration::from_secs(30), cdp.call(None, "Browser.getVersion", serde_json::json!({}))).await;
+        let ready =
+            tokio::time::timeout(Duration::from_secs(30), cdp.call(None, "Browser.getVersion", serde_json::json!({})))
+                .await;
         match ready {
             Ok(Ok(_)) => Ok((browser, cdp)),
             Ok(Err(e)) => {
-                browser.shutdown(Duration::from_millis(200)).await;
-                bail!("Chromium ({}) closed its debugging pipe during launch: {e}", display.name())
+                // The pipe closed: Chromium (or its wrapper) is exiting.
+                let end = Instant::now() + Duration::from_secs(2);
+                let mut status = browser.exit_status();
+                while status.is_none() && Instant::now() < end {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    status = browser.exit_status();
+                }
+                browser.shutdown(Duration::ZERO).await;
+                match status {
+                    Some(0) => bail!(
+                        "Chromium ({}) exited during launch without an error (is the profile open in another Chromium?)",
+                        display.name()
+                    ),
+                    Some(code) => bail!("Chromium ({}) exited during launch with status {code}", display.name()),
+                    None => bail!("Chromium ({}) closed its debugging pipe during launch: {e}", display.name()),
+                }
             }
             Err(_) => {
-                browser.shutdown(Duration::from_millis(200)).await;
+                browser.shutdown(Duration::ZERO).await;
                 bail!("Chromium ({}) didn't answer on its debugging pipe", display.name())
             }
         }
@@ -159,23 +220,64 @@ impl Browser {
         self.child.id()
     }
 
-    pub fn exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    /// The child's exit code (128+signal if killed) once it has exited.
+    /// Doesn't reap it, so its pid (and process group id) stays reserved
+    /// until `shutdown` or drop has signalled the group.
+    fn exit_status(&self) -> Option<i32> {
+        if self.reaped {
+            return Some(0);
+        }
+        // SAFETY: waitid on our own child with WNOWAIT only reads its state.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe {
+            libc::waitid(libc::P_PID, self.child.id(), &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+        };
+        // SAFETY: si_pid/si_status are valid for SIGCHLD-style info.
+        if r != 0 || unsafe { info.si_pid() } == 0 {
+            return None;
+        }
+        let status = unsafe { info.si_status() };
+        Some(if info.si_code == libc::CLD_EXITED { status } else { 128 + status })
     }
 
-    /// Wait up to `wait` for a clean exit (after Browser.close), then kill
-    /// the whole process group.
+    pub fn exited(&mut self) -> bool {
+        self.exit_status().is_some()
+    }
+
+    fn signal_group(&self, sig: i32) {
+        if !self.reaped {
+            // SAFETY: plain kill(2); the leader is unreaped, so the group id
+            // can't have been reused.
+            unsafe { libc::kill(-(self.child.id() as i32), sig) };
+        }
+    }
+
+    /// Wait up to `wait` for a clean exit (after Browser.close), then end
+    /// the whole process group (KWin, Chromium helpers) and reap it.
     pub async fn shutdown(mut self, wait: Duration) {
         let start = Instant::now();
         while !self.exited() && start.elapsed() < wait {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        // Clear out what is left of the group (KWin, Chromium helpers).
-        let pgid = self.child.id();
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pgid}")])
-            .stderr(Stdio::null())
-            .status();
+        self.signal_group(libc::SIGTERM);
+        let start = Instant::now();
+        while !self.exited() && start.elapsed() < Duration::from_secs(2) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.signal_group(libc::SIGKILL);
         let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+impl Drop for Browser {
+    /// A pool dropped without `shutdown` (panic, early return) must not
+    /// leave Chromium running with the profile locked.
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.signal_group(libc::SIGKILL);
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
     }
 }
