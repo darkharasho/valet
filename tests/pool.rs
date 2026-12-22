@@ -502,7 +502,9 @@ async fn failed_open_leaves_no_tab() {
         pool.open("pool-failopen", &format!("{base}/a")).await?;
         let e = pool.open("pool-failopen", "http://127.0.0.1:1/").await.unwrap_err();
         assert!(e.to_string().starts_with("navigation_failed:"), "{e}");
+        let started = std::time::Instant::now();
         let tabs = pool.tabs().await?;
+        assert!(started.elapsed() < Duration::from_secs(4), "tabs() took {:?}", started.elapsed());
         assert_eq!(tabs.iter().map(|t| t.tab.as_str()).collect::<Vec<_>>(), ["t1"], "{tabs:?}");
         let e = pool.snapshot("t2").await.unwrap_err();
         assert!(e.to_string().starts_with("unknown_tab:"), "{e}");

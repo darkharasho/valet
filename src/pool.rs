@@ -229,6 +229,15 @@ pub fn check_url(url: &str) -> Result<()> {
     }
 }
 
+/// Wait (briefly) for a closed target to disappear, so `tabs` doesn't
+/// adopt it as a popup while it is still shutting down.
+async fn wait_target_gone(cdp: &Cdp, target: &str) {
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end && cdp.pages().await.is_ok_and(|p| p.iter().any(|(t, _)| t == target)) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// How long `tabs` waits for one tab to report its URL and title.
 const TAB_INFO_WAIT: Duration = Duration::from_secs(2);
 
@@ -604,6 +613,7 @@ impl BrowserPool {
                             cdp.call(None, "Target.closeTarget", json!({ "targetId": target })),
                         )
                         .await;
+                        wait_target_gone(&cdp, &target).await;
                     }
                 }
                 Err(self.fail(profile, &entry.cdp, e).await)
@@ -742,6 +752,7 @@ impl BrowserPool {
         match r {
             Ok(_) => {
                 self.state.inner.lock().unwrap().tabs.remove(tab);
+                wait_target_gone(&h.cdp, &h.target).await;
                 Ok(())
             }
             Err(e) => Err(self.fail(&h.profile, &h.cdp, e).await),
@@ -804,7 +815,10 @@ impl BrowserPool {
                 inner.tabs.values().filter(|t| t.profile == profile).map(|t| t.target.clone()).collect()
             };
             for (target, _, _) in pages.iter().filter(|(t, _, _)| !known.contains(t)) {
-                if let Ok((session, frame)) = Self::setup_page(&entry, target).await {
+                // A target that is closing may never answer: don't wait long.
+                if let Ok(Ok((session, frame))) =
+                    tokio::time::timeout(Duration::from_secs(5), Self::setup_page(&entry, target)).await
+                {
                     self.register(&profile, &entry, target, session, frame);
                 }
             }

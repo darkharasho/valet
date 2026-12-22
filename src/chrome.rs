@@ -241,7 +241,15 @@ impl Browser {
             tokio::time::timeout(Duration::from_secs(30), cdp.call(None, "Browser.getVersion", serde_json::json!({})))
                 .await;
         match ready {
-            Ok(Ok(_)) => Ok((browser, cdp)),
+            Ok(Ok(_)) => {
+                // The pipe answers before the first page exists; callers
+                // expect the start page to be there.
+                let end = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < end && cdp.pages().await.is_ok_and(|p| p.is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok((browser, cdp))
+            }
             Ok(Err(e)) => {
                 // The pipe closed: Chromium (or its wrapper) is exiting.
                 let end = Instant::now() + Duration::from_secs(2);
