@@ -63,7 +63,7 @@ Do this once, as the owner. Nothing below prints the service-account token.
 
 1. Create the vault: `op vault create "Agent Browser"`.
 2. Move the logins Valet may use into it, starting with your Google developer login. Make sure each lists its sign-in host as a website (`https://accounts.google.com` for Google). Moving keeps one copy, so your own autofill keeps working.
-3. Create a read-only service account on that vault and save its token straight into your Private vault. The token goes through a pipe into a JSON item template, never to the terminal:
+3. Create a read-only service account on that vault and save its token straight into your Private vault. This needs `jq`. The token goes through a pipe into a JSON item template, never to the terminal:
 
    ```
    op service-account create valet --vault "Agent Browser:read_items" --raw \
@@ -72,7 +72,18 @@ Do this once, as the owner. Nothing below prints the service-account token.
      | op item create --vault Private -
    ```
 
-   The token is only shown once, so if this fails, delete the service account in 1Password and run it again.
+   The token is only shown once, so if this fails, delete the service account in 1Password and run it again. To rehearse the second half first without spending a real token, feed it a dummy value; `--dry-run` previews the item without saving it:
+
+   ```
+   echo test \
+     | jq -Rn '{title: "Valet service account", category: "API_CREDENTIAL",
+                fields: [{id: "credential", label: "credential", type: "CONCEALED", value: input}]}' \
+     | op item create --vault Private - --dry-run
+   ```
+
+   Or use the web UI instead: in 1Password, open Developer → Service Accounts, create one with read access to "Agent Browser" only, and save the token into 1Password on the same screen. Then set `token_ref` (below) to the `op://<vault>/<item>/<field>` reference of the saved token (1Password shows it under the field's "Copy Secret Reference").
+
+   Individual accounts call the private vault "Personal", not "Private": use `--vault Personal` above and set `token_ref` to `op://Personal/Valet service account/credential` in `config.json`.
 4. Run `valet op check`. It reads the token and lists each item with the hosts it may sign in on; it never prints a secret. It warns about items whose websites look like bare parent domains.
 
 Valet reads `op://Private/Valet service account/credential` and the vault `Agent Browser` by default. To use other names, put them in `~/.config/valet/config.json`:
@@ -80,6 +91,8 @@ Valet reads `op://Private/Valet service account/credential` and the vault `Agent
 ```json
 { "onepassword": { "token_ref": "op://Private/Valet service account/credential", "vault": "Agent Browser" } }
 ```
+
+Valet runs the `op` CLI. A daemon started by an MCP client inherits that client's environment, so `op` must be on its `PATH`; otherwise set `VALET_OP` to the full path of `op`. If you are signed in to several 1Password accounts, set `OP_ACCOUNT` (the account's sign-in address or ID) for the daemon so `op read` picks the right one.
 
 The first `login` after the daemon starts asks the 1Password desktop app to approve reading the token. Run `valet op check` once per session, while you are at the machine, so that approval happens while you are watching. If the service-account token changes, `valet op check` re-reads it (a token that 1Password refuses is also dropped, and the next call reads it again).
 
@@ -124,7 +137,7 @@ valet close t1
 valet stop                                              # stops the daemon
 ```
 
-Sign a tab in with `valet login t1` (after the one-time 1Password setup above). It prints `logged_in`, `needs_human: <reason>` or `no_match: <reason>`, plus the steps it took and any candidate items; pick one with `--item <title>`. Exit code is 0 for all three. `valet op check` lists the vault's items, and `valet op reset <title>` clears an item's cooldown after a rejected password. For a first sign-in that needs a person, `valet spike signin --profile <name>` opens a visible window.
+Sign a tab in with `valet login t1` (after the one-time 1Password setup above). It prints `logged_in`, `needs_human: <reason>` or `no_match: <reason>`, plus the steps it took and any candidate items; pick one with `--item <title>`. Exit code is 0 for all three. `valet op check` lists the vault's items, and `valet op reset <title>` clears the cooldown after a rejected password (for every item with that title). `op reset` is CLI only; agents can't call it. For a first sign-in that needs a person, `valet spike signin --profile <name>` opens a visible window.
 
 Chromium runs on a private display by default, so no window shows on your desktop. Set `VALET_DISPLAY=headless` to use Chromium's headless mode instead.
 
