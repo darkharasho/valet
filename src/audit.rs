@@ -27,6 +27,15 @@ pub struct AuditEntry {
     /// Tabs an `act` opened (popups, target=_blank).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub opened_tabs: Option<Vec<String>>,
+    /// `login`: the 1Password item's title (never a credential).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// `login`: field kinds typed (`username`, `password`, `otp`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<String>>,
+    /// `login`: the result status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub ok: bool,
     pub error: Option<String>,
 }
@@ -45,6 +54,9 @@ impl AuditEntry {
             action: Some(action.to_string()),
             value_len: value.map(|v| v.chars().count()),
             opened_tabs: None,
+            item: None,
+            steps: None,
+            status: None,
             ok: true,
             error: None,
         }

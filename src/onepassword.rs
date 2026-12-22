@@ -19,6 +19,19 @@ pub struct OpItem {
     pub urls: Vec<String>,
 }
 
+impl OpItem {
+    /// The item's distinct website hosts, normalized, in order.
+    pub fn hosts(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for h in self.urls.iter().filter_map(|u| item_host(u)) {
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out
+    }
+}
+
 /// Normalized host (the URL parser lowercases and punycodes it), without a
 /// trailing dot. `None` when there is no usable host.
 fn host_of(u: &Url) -> Option<String> {

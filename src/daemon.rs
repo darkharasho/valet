@@ -5,6 +5,9 @@ use crate::actions::{self, Action};
 use crate::audit::{Audit, AuditEntry, now_rfc3339};
 use crate::auth::{Clients, clients_path};
 use crate::chrome::Display;
+use crate::config;
+use crate::login::Login;
+use crate::onepassword::Op;
 use crate::paths;
 use crate::pool::BrowserPool;
 use crate::rpc::{MAX_LINE, Request, Response};
@@ -56,6 +59,8 @@ impl ClientStore {
 
 struct Ctx {
     pool: BrowserPool,
+    login: Login,
+    vault: String,
     audit: Option<Audit>,
     clients: ClientStore,
     shutdown: Notify,
@@ -125,6 +130,31 @@ fn lock_daemon(dir: &Path, socket: &Path) -> Result<std::fs::File> {
 }
 
 pub async fn serve(display: Display, socket: &Path) -> Result<()> {
+    serve_with_op(display, socket, None, Vec::new()).await
+}
+
+/// `serve` with a chosen `op` binary and extra child env (tests only; `None`
+/// means `$VALET_OP` or `op`).
+#[doc(hidden)]
+pub async fn serve_with_op(
+    display: Display,
+    socket: &Path,
+    op_binary: Option<PathBuf>,
+    op_env: Vec<(String, String)>,
+) -> Result<()> {
+    let cfg_path = config::config_path();
+    let cfg = config::load(&cfg_path)
+        .with_context(|| format!("cannot start: {} is not valid (fix or remove it)", cfg_path.display()))?;
+    let vault = cfg.onepassword.vault.clone();
+    let loopback = cfg.onepassword.insecure_loopback_http;
+    let mut op = match op_binary {
+        Some(bin) => Op::new_with_binary(cfg.onepassword, bin),
+        None => Op::new(cfg.onepassword),
+    };
+    for (k, v) in &op_env {
+        op = op.with_env(k, v);
+    }
+    let login = Login::new(op, loopback);
     let dir = socket.parent().context("socket path has no parent directory")?;
     ensure_private_dir(dir)?;
     // Handlers first, so a signal during startup is not lost to the default action.
@@ -159,6 +189,8 @@ pub async fn serve(display: Display, socket: &Path) -> Result<()> {
     };
     let ctx = Arc::new(Ctx {
         pool: BrowserPool::new(display),
+        login,
+        vault,
         audit,
         clients: ClientStore::new(clients_path()),
         shutdown: Notify::new(),
@@ -249,6 +281,15 @@ struct TabP {
     tab: String,
 }
 #[derive(Deserialize)]
+struct LoginP {
+    tab: String,
+    item: Option<String>,
+}
+#[derive(Deserialize)]
+struct ResetP {
+    title: String,
+}
+#[derive(Deserialize)]
 struct ActP {
     tab: String,
     r#ref: String,
@@ -272,6 +313,9 @@ fn base_entry(client: &str, method: &str) -> AuditEntry {
         action: None,
         value_len: None,
         opened_tabs: None,
+        item: None,
+        steps: None,
+        status: None,
         ok: true,
         error: None,
     }
@@ -353,6 +397,41 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
             entry.profile = pool.tab_profile(&p.tab);
             pool.close(&p.tab).await?;
             Ok(json!({}))
+        }
+        "login" => {
+            let p: LoginP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
+            entry.item = p.item.clone();
+            let r = ctx.login.login(pool, &p.tab, p.item.as_deref()).await;
+            // The page the call ended on (best effort; the tab may be gone).
+            if let Ok(tabs) = pool.tabs().await {
+                entry.url = tabs.into_iter().find(|t| t.tab == p.tab).map(|t| t.url);
+            }
+            let r = r?;
+            entry.item = r.item.clone().or(entry.item.take());
+            entry.steps = Some(r.steps.clone());
+            entry.status = serde_json::to_value(r.status)?.as_str().map(str::to_string);
+            Ok(serde_json::to_value(r)?)
+        }
+        "op_check" => {
+            let items = ctx.login.check().await?;
+            let items: Vec<Value> = items
+                .into_iter()
+                .map(|(i, w)| {
+                    let mut v = json!({ "title": i.title, "hosts": i.hosts() });
+                    if let Some(w) = w {
+                        v["warning"] = json!(w);
+                    }
+                    v
+                })
+                .collect();
+            Ok(json!({ "vault": ctx.vault, "items": items }))
+        }
+        "op_reset" => {
+            let p: ResetP = params(p)?;
+            entry.item = Some(p.title.clone());
+            Ok(json!({ "reset": ctx.login.reset(&p.title) }))
         }
         "tabs" => Ok(serde_json::to_value(pool.tabs().await?)?),
         "shutdown" => Ok(json!({})),

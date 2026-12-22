@@ -52,6 +52,199 @@ async fn start() -> Daemon {
     Daemon { sock, task, _dir: dir }
 }
 
+const OP_TOKEN: &str = "ops_daemonfixturetoken";
+const OP_USER: &str = "daemon-fixture@example.com";
+const OP_PW: &str = "daemon-fixture-pw-9d2";
+
+/// A fake `op` in its own temp dir with the given (id, title, website) items.
+struct OpRig {
+    dir: tempfile::TempDir,
+}
+
+impl OpRig {
+    fn new(items: &[(&str, &str, String)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-op"), p.join("fake-op")).unwrap();
+        std::fs::write(p.join("token"), OP_TOKEN).unwrap();
+        let list: Vec<_> = items
+            .iter()
+            .map(|(id, title, url)| json!({ "id": id, "title": title, "urls": [{ "href": url, "primary": true }] }))
+            .collect();
+        std::fs::write(p.join("items.json"), serde_json::to_string(&list).unwrap()).unwrap();
+        for (id, title, url) in items {
+            let item = json!({ "id": id, "title": title, "urls": [{ "href": url }], "fields": [
+                { "id": "username", "type": "STRING", "purpose": "USERNAME", "value": OP_USER },
+                { "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "value": OP_PW },
+            ]});
+            std::fs::write(p.join(format!("item-{id}.json")), item.to_string()).unwrap();
+            std::fs::write(p.join(format!("otp-{id}")), "735190\n").unwrap();
+        }
+        OpRig { dir }
+    }
+}
+
+/// Daemon wired to a fake `op`; loopback http matching is enabled in config.
+async fn start_with_rig(rig: &OpRig) -> Daemon {
+    common::test_home();
+    let cfg = valet::config::config_path();
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(&cfg, r#"{"onepassword":{"insecure_loopback_http":true}}"#).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run").join("valet.sock");
+    let s = sock.clone();
+    let bin = rig.dir.path().join("fake-op");
+    let env = vec![
+        ("FAKE_OP_DIR".to_string(), rig.dir.path().to_str().unwrap().to_string()),
+        ("FAKE_OP_LOG".to_string(), rig.dir.path().join("log").to_str().unwrap().to_string()),
+    ];
+    let task = tokio::spawn(async move { valet::daemon::serve_with_op(Display::Headless, &s, Some(bin), env).await });
+    wait_for_socket(&sock).await;
+    Daemon { sock, task, _dir: dir }
+}
+
+const ONE: &str = "<html><body><h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+<input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+<script>f.onsubmit=e=>{e.preventDefault();location.href='/home'}</script></body></html>";
+const HOME: &str = "<html><body><h1>Welcome</h1><p>You are signed in.</p></body></html>";
+
+#[tokio::test]
+async fn login_over_socket() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("login-client");
+    let base = common::serve_html(vec![("/one", ONE.into()), ("/home", HOME.into())]).await;
+    let rig = OpRig::new(&[("i1", "Daemon site", base.clone())]);
+    let d = start_with_rig(&rig).await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        let info = c.call("open", json!({"profile": "daemon-login", "url": format!("{base}/one")})).await?;
+        let tab = info["tab"].as_str().unwrap().to_string();
+        let res = c.call("login", json!({"tab": tab})).await?;
+        assert_eq!(res["status"], "logged_in", "{res}");
+        assert_eq!(res["item"], "Daemon site");
+        assert_eq!(res["steps"], json!(["username", "password"]));
+        let snap = c.call("snapshot", json!({"tab": tab})).await?;
+        assert!(snap["text"].as_str().unwrap().contains("Welcome"));
+        c.call("close", json!({"tab": tab})).await?;
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn audit_has_login_without_secrets() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("login-audit-client");
+    let base = common::serve_html(vec![("/one", ONE.into()), ("/home", HOME.into())]).await;
+    let rig = OpRig::new(&[("i1", "Audit site", base.clone())]);
+    let d = start_with_rig(&rig).await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        let info = c.call("open", json!({"profile": "daemon-login-audit", "url": format!("{base}/one")})).await?;
+        let tab = info["tab"].as_str().unwrap().to_string();
+        let res = c.call("login", json!({"tab": tab})).await?;
+        assert_eq!(res["status"], "logged_in", "{res}");
+        // An error path: unknown tab.
+        let e = c.call("login", json!({"tab": "nope"})).await.unwrap_err();
+        assert!(e.to_string().starts_with("unknown_tab:"), "{e}");
+        c.call("close", json!({"tab": tab})).await?;
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+    let audit = audit_text();
+    let lines: Vec<Value> = audit
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|v: &Value| v["method"] == "login")
+        .collect();
+    let ok = lines.iter().find(|v| v["ok"] == true && v["item"] == "Audit site").expect("login audit line");
+    assert_eq!(ok["status"], "logged_in");
+    assert_eq!(ok["steps"], json!(["username", "password"]));
+    assert_eq!(ok["profile"], "daemon-login-audit");
+    assert!(ok["url"].as_str().unwrap().ends_with("/home"), "{ok}");
+    assert!(ok["tab"].is_string());
+    assert!(lines.iter().any(|v| v["ok"] == false && v["error"].as_str().is_some_and(|e| e.starts_with("unknown_tab"))));
+    let log = std::fs::read_to_string(valet::paths::state_dir().join("daemon.log")).unwrap_or_default();
+    for secret in [OP_TOKEN, OP_USER, OP_PW, "735190"] {
+        assert!(!audit.contains(secret), "audit leaked {secret}");
+        assert!(!log.contains(secret), "daemon.log leaked {secret}");
+    }
+}
+
+#[tokio::test]
+async fn op_check_lists_items_and_warns() {
+    let token = new_client("opcheck-client");
+    let rig = OpRig::new(&[
+        ("i1", "Deep site", "https://accounts.example.org/login".into()),
+        ("i2", "Bare google", "https://google.com".into()),
+    ]);
+    let d = start_with_rig(&rig).await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        let res = c.call("op_check", json!({})).await?;
+        assert_eq!(res["vault"], "Agent Browser");
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{res}");
+        let deep = items.iter().find(|i| i["title"] == "Deep site").unwrap();
+        assert_eq!(deep["hosts"], json!(["accounts.example.org"]));
+        assert!(deep.get("warning").is_none(), "{deep}");
+        let g = items.iter().find(|i| i["title"] == "Bare google").unwrap();
+        assert_eq!(g["hosts"], json!(["google.com"]));
+        assert!(g["warning"].as_str().is_some_and(|w| !w.is_empty()), "{g}");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn op_reset_clears_cooldown() {
+    let token = new_client("opreset-client");
+    let rig = OpRig::new(&[("i1", "Some site", "https://example.org".into())]);
+    let d = start_with_rig(&rig).await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        // Nothing is cooling down.
+        assert_eq!(c.call("op_reset", json!({"title": "Some site"})).await?, json!({"reset": false}));
+        let e = c.call("op_reset", json!({})).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request:"), "{e}");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn op_unavailable_error_code() {
+    let token = new_client("opdown-client");
+    let rig = OpRig::new(&[]);
+    std::fs::remove_file(rig.dir.path().join("items.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    common::test_home();
+    let sock = dir.path().join("run").join("valet.sock");
+    let s = sock.clone();
+    let task = tokio::spawn(async move {
+        valet::daemon::serve_with_op(Display::Headless, &s, Some("/nonexistent/op".into()), vec![]).await
+    });
+    wait_for_socket(&sock).await;
+    let d = Daemon { sock, task, _dir: dir };
+    let mut c = Client::connect(&d.sock, token.clone()).await.unwrap();
+    let e = c.call("op_check", json!({})).await.unwrap_err();
+    assert!(e.to_string().starts_with("onepassword_unavailable:"), "{e}");
+    drop(c);
+    d.stop(&token).await;
+}
+
 impl Daemon {
     async fn stop(self, token: &str) {
         let mut c = Client::connect(&self.sock, token.to_string()).await.unwrap();
