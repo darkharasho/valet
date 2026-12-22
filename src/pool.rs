@@ -147,6 +147,14 @@ struct Tab {
     last_text: String,
     /// Dialogs dismissed since they were last reported.
     dialogs: DialogLog,
+    /// Serializes the top-level operations on this tab (`act`, `navigate`,
+    /// `close`, later `login`). See `BrowserPool::lock_tab`.
+    op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Nodes (backend ids) filled with a secret: masked in snapshots until
+    /// the document changes.
+    filled: HashSet<i64>,
+    /// loaderId of the document `filled` belongs to (empty: not yet known).
+    filled_loader: String,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -410,6 +418,7 @@ impl BrowserPool {
                         let Some(state) = weak.upgrade() else { break };
                         if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
                             tab.invalidate();
+                            tab.filled.clear();
                         }
                         continue;
                     }
@@ -460,7 +469,10 @@ impl BrowserPool {
                         // Every cross-document commit (reload, same-URL
                         // navigation) invalidates refs, unless the current
                         // snapshot was already taken of this very document.
-                        Some(l) if tab.doc_loader != l => tab.invalidate(),
+                        Some(l) if tab.doc_loader != l => {
+                            tab.invalidate();
+                            tab.filled.clear();
+                        }
                         Some(_) => {}
                         None if tab.refs_url != url => tab.invalidate(),
                         None => {}
@@ -483,6 +495,9 @@ impl BrowserPool {
                 doc_refs: HashMap::new(),
                 last_text: String::new(),
                 dialogs: DialogLog::default(),
+                op_lock: Arc::default(),
+                filled: HashSet::new(),
+                filled_loader: String::new(),
                 watcher,
             },
         );
@@ -542,6 +557,43 @@ impl BrowserPool {
     fn reset_doc(&self, tab: &str) {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
             t.invalidate();
+            t.filled.clear();
+        }
+    }
+
+    /// Hold the tab for one top-level operation. `act`, `navigate` and
+    /// `close` (and `login`) take it for their whole duration, so nothing
+    /// else can act on a tab while, say, a login types a password.
+    ///
+    /// Lock ordering: this is a tokio mutex held across awaits by design,
+    /// so it is always taken FIRST: never while holding a profile lock or a
+    /// state (std) guard, and never nested for the same tab. The shared
+    /// helpers (`type_text`, `click_node`, `press_enter`, `snapshot_raw`,
+    /// ...) do not take it, so a holder can call them. `close` takes it
+    /// too: closing a locked tab waits for the holder to finish, and the
+    /// holder never calls `close`, so this can't deadlock. The guard owns
+    /// its mutex, so it stays valid after the tab is forgotten.
+    #[doc(hidden)]
+    pub async fn lock_tab(&self, tab: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = {
+            let inner = self.state.inner.lock().unwrap();
+            if inner.dead.contains_key(tab) {
+                bail!("browser_exited: the browser for tab {tab} exited; open a new tab");
+            }
+            inner.tabs.get(tab).ok_or_else(|| anyhow!("unknown_tab: no tab '{tab}'"))?.op_lock.clone()
+        };
+        Ok(lock.lock_owned().await)
+    }
+
+    /// Mask this node's value in snapshots until the document changes.
+    #[doc(hidden)]
+    pub fn mark_filled(&self, tab: &str, node: i64) {
+        if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            if !t.doc_loader.is_empty() && t.filled_loader != t.doc_loader {
+                t.filled.clear();
+                t.filled_loader = t.doc_loader.clone();
+            }
+            t.filled.insert(node);
         }
     }
 
@@ -551,6 +603,10 @@ impl BrowserPool {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
             if t.doc_loader != loader {
                 t.doc_refs.clear();
+            }
+            if t.filled_loader != loader {
+                t.filled.clear();
+                t.filled_loader = loader.clone();
             }
             t.doc_loader = loader;
             stabilize(t, snap);
@@ -730,18 +786,64 @@ impl BrowserPool {
         Ok(())
     }
 
+    /// Backend ids of the main frame's password and one-time-code inputs,
+    /// plus the nodes `mark_filled` recorded. One evaluate, one
+    /// `getProperties` for the elements and one `describeNode` each. Fails
+    /// closed: if the set can't be built there is no snapshot.
+    async fn masked_nodes(&self, id: &str, h: &TabHandle) -> Result<HashSet<i64>> {
+        let s = Some(h.session.as_str());
+        let r = h
+            .cdp
+            .call(
+                s,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "Array.from(document.querySelectorAll('input[type=password],[autocomplete~=one-time-code]'))",
+                    "objectGroup": "valet-mask",
+                }),
+            )
+            .await?;
+        let mut out: HashSet<i64> = self
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .tabs
+            .get(id)
+            .map(|t| t.filled.clone())
+            .unwrap_or_default();
+        if let Some(arr) = r["result"]["objectId"].as_str() {
+            let props = h
+                .cdp
+                .call(s, "Runtime.getProperties", json!({ "objectId": arr, "ownProperties": true }))
+                .await?;
+            for p in props["result"].as_array().into_iter().flatten() {
+                let numeric = p["name"].as_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+                let Some(obj) = p["value"]["objectId"].as_str().filter(|_| numeric) else { continue };
+                let d = h.cdp.call(s, "DOM.describeNode", json!({ "objectId": obj })).await?;
+                if let Some(b) = d["node"]["backendNodeId"].as_i64() {
+                    out.insert(b);
+                }
+            }
+        }
+        let _ = h.cdp.call(s, "Runtime.releaseObjectGroup", json!({ "objectGroup": "valet-mask" })).await;
+        Ok(out)
+    }
+
     async fn take_snapshot(&self, id: &str, h: &TabHandle) -> Result<Snapshot> {
         let loader = Self::main_loader(h).await?;
+        let masked = self.masked_nodes(id, h).await?;
         let tree = h.cdp.call(Some(&h.session), "Accessibility.getFullAXTree", json!({})).await?;
         let nodes: Vec<Value> = tree["nodes"].as_array().cloned().unwrap_or_default();
         let url = Self::eval_str(h, "location.href").await?;
-        let mut snap = snapshot::from_ax_tree(&nodes, &origin_of(&url), snapshot::DEFAULT_MAX_LINES);
+        let mut snap = snapshot::from_ax_tree_masked(&nodes, &origin_of(&url), snapshot::DEFAULT_MAX_LINES, &masked);
         self.commit_snapshot(id, &mut snap, url, loader);
         Ok(snap)
     }
 
     pub async fn navigate(&self, tab: &str, url: &str) -> Result<Snapshot> {
         check_url(url)?;
+        let _lock = self.lock_tab(tab).await?;
         let h = self.tab_handle(tab).await?;
         let r: Result<Snapshot> = async {
             let settled = self.go(tab, &h, url).await?;
@@ -795,6 +897,7 @@ impl BrowserPool {
         if self.state.inner.lock().unwrap().dead.remove(tab).is_some() {
             return Ok(());
         }
+        let _lock = self.lock_tab(tab).await?;
         let h = self.tab_handle(tab).await?;
         let r = h.cdp.call(None, "Target.closeTarget", json!({ "targetId": h.target })).await;
         match r {

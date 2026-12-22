@@ -136,29 +136,65 @@ async fn call_on(h: &TabHandle, object: &str, func: &str, args: Vec<Value>) -> R
     Ok(r["result"]["value"].clone())
 }
 
+/// Hit-tested left click on a node. Checks the document is still the one
+/// the refs came from. Does not take the tab lock (see `BrowserPool::lock_tab`).
+pub(crate) async fn click_node(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64) -> Result<()> {
+    let (x, y) = click_point(h, node).await?;
+    pool.verify_document(tab, h).await?;
+    mouse(h, "mouseMoved", x, y, json!({})).await?;
+    let b = json!({ "button": "left", "clickCount": 1 });
+    mouse(h, "mousePressed", x, y, b.clone()).await?;
+    mouse(h, "mouseReleased", x, y, b).await?;
+    Ok(())
+}
+
+/// Replace a field's text: focus it, select what is there, check the focus
+/// really landed on this element in the top frame, then insert the text.
+/// Does not take the tab lock.
+pub(crate) async fn type_text(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, text: &str) -> Result<()> {
+    let s = Some(h.session.as_str());
+    pool.verify_document(tab, h).await?;
+    h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
+    let obj = resolve(h, node).await?;
+    let focused = call_on(
+        h,
+        &obj,
+        "function() { const w = this.ownerDocument.defaultView; \
+         if (!w || w !== w.top) return false; \
+         if (this.isContentEditable) document.getSelection().selectAllChildren(this); else this.select?.(); \
+         return this.getRootNode().activeElement === this; }",
+        vec![],
+    )
+    .await?;
+    if focused != json!(true) {
+        bail!("bad_request: the element did not take focus in the top frame");
+    }
+    h.cdp.call(s, "Input.insertText", json!({ "text": text })).await?;
+    Ok(())
+}
+
+/// Press Enter in whatever has focus. Does not take the tab lock.
+#[allow(dead_code)] // used by `login` (next task)
+pub(crate) async fn press_enter(pool: &BrowserPool, tab: &str, h: &TabHandle) -> Result<()> {
+    pool.verify_document(tab, h).await?;
+    let key = json!({ "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13 });
+    let mut down = key.clone();
+    down["type"] = json!("keyDown");
+    down["text"] = json!("\r");
+    let mut up = key;
+    up["type"] = json!("keyUp");
+    h.cdp.call(Some(&h.session), "Input.dispatchKeyEvent", down).await?;
+    h.cdp.call(Some(&h.session), "Input.dispatchKeyEvent", up).await?;
+    Ok(())
+}
+
 async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action: Action, value: Option<&str>) -> Result<()> {
     let s = Some(h.session.as_str());
     match action {
-        Action::Click => {
-            let (x, y) = click_point(h, node).await?;
-            pool.verify_document(tab, h).await?;
-            mouse(h, "mouseMoved", x, y, json!({})).await?;
-            let b = json!({ "button": "left", "clickCount": 1 });
-            mouse(h, "mousePressed", x, y, b.clone()).await?;
-            mouse(h, "mouseReleased", x, y, b).await?;
-        }
+        Action::Click => click_node(pool, tab, h, node).await?,
         Action::Type => {
             let v = value.ok_or_else(|| anyhow!("bad_request: type needs value"))?;
-            pool.verify_document(tab, h).await?;
-            h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
-            let obj = resolve(h, node).await?;
-            call_on(
-                h,
-                &obj,
-                "function() { if (this.isContentEditable) document.getSelection().selectAllChildren(this); else this.select?.(); }",
-                vec![],
-            ).await?;
-            h.cdp.call(s, "Input.insertText", json!({ "text": v })).await?;
+            type_text(pool, tab, h, node, v).await?;
         }
         Action::Select => {
             let v = value.ok_or_else(|| anyhow!("bad_request: select needs value"))?;
@@ -207,6 +243,7 @@ async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action
 }
 
 pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: Option<&str>) -> Result<ActResult> {
+    let _lock = pool.lock_tab(tab).await?;
     let h = pool.tab_handle(tab).await?;
     let node = pool.lookup_ref(tab, r)?;
     pool.verify_document(tab, &h).await?;

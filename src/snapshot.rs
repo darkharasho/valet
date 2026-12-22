@@ -52,6 +52,8 @@ struct Walk<'a> {
     next_ref: usize,
     /// Current recursion depth of `visit`.
     nest: usize,
+    /// Backend ids whose values must never be shown.
+    masked: &'a HashSet<i64>,
 }
 
 const MAX_OPTIONS: usize = 25;
@@ -200,7 +202,11 @@ impl<'a> Walk<'a> {
                     Some(Value::Null) | None => String::new(),
                     Some(o) => o.to_string(),
                 };
-                line.push_str(&format!(" value={v:?}"));
+                if !v.is_empty() && backend.is_some_and(|b| self.masked.contains(&b)) {
+                    line.push_str(" value=\"•••\"");
+                } else {
+                    line.push_str(&format!(" value={v:?}"));
+                }
             }
             "checkbox" | "radio" | "switch" => {
                 let c = match prop(node, "checked") {
@@ -255,6 +261,11 @@ impl<'a> Walk<'a> {
             r = Some((rf, b));
         }
         self.lines.push((line, r));
+        // A masked field's text children (Chrome mirrors the value as
+        // StaticText under the textbox) would leak the value.
+        if backend.is_some_and(|b| self.masked.contains(&b)) {
+            return;
+        }
         let own = shown_name.as_str();
         for c in &children {
             // A nameless focusable generic already shows its full text.
@@ -271,6 +282,12 @@ impl<'a> Walk<'a> {
 }
 
 pub fn from_ax_tree(nodes: &[Value], origin: &str, max_lines: usize) -> Snapshot {
+    from_ax_tree_masked(nodes, origin, max_lines, &HashSet::new())
+}
+
+/// Like `from_ax_tree`, but the values of the `masked` backend nodes
+/// render as `•••`.
+pub fn from_ax_tree_masked(nodes: &[Value], origin: &str, max_lines: usize, masked: &HashSet<i64>) -> Snapshot {
     let by_id: HashMap<&str, &Value> = nodes
         .iter()
         .filter_map(|n| Some((n["nodeId"].as_str()?, n)))
@@ -297,6 +314,7 @@ pub fn from_ax_tree(nodes: &[Value], origin: &str, max_lines: usize) -> Snapshot
         lines: vec![],
         next_ref: 0,
         nest: 0,
+        masked,
     };
     for n in nodes {
         if let Some(id) = n["nodeId"].as_str()
@@ -414,6 +432,28 @@ mod tests {
             .skip(1)
             .map(String::from)
             .collect()
+    }
+
+    #[test]
+    fn masked_values_hidden() {
+        let nodes = vec![
+            n("1", "RootWebArea", "t", &["2"]),
+            {
+                let mut v = n("2", "textbox", "Password", &[]);
+                v["value"] = json!({"value": "hunter2"});
+                v
+            },
+        ];
+        let masked: HashSet<i64> = [102].into();
+        let mut nodes = nodes;
+        nodes[0]["childIds"] = json!(["2"]);
+        nodes[1]["childIds"] = json!(["3"]);
+        nodes.push(n("3", "StaticText", "hunter2", &[]));
+        let s = from_ax_tree_masked(&nodes, "o", 1500, &masked);
+        assert!(s.text.contains("value=\"•••\""), "{}", s.text);
+        assert!(!s.text.contains("hunter2"), "{}", s.text);
+        let open = from_ax_tree(&nodes, "o", 1500);
+        assert!(open.text.contains("hunter2"));
     }
 
     #[test]

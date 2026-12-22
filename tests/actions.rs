@@ -398,3 +398,26 @@ async fn busy_tab_does_not_stall_tabs() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn tab_lock_serializes() {
+    let (base, pool, p) = setup!(
+        "act-lock",
+        vec![("/a", "<html><body><button>Go</button></body></html>".into())]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let b = find_ref(&s.text, "button \"Go\"");
+        let guard = pool.lock_tab("t1").await?;
+        let mut fut = Box::pin(act(&pool, "t1", &b, Action::Click, None));
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fut).await;
+        assert!(early.is_err(), "act ran while the tab was locked");
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(20), fut).await??;
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

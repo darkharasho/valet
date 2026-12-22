@@ -549,3 +549,71 @@ async fn relaunched_profile_starts_with_one_tab() {
     second.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn password_and_otp_values_masked() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![(
+        "/a",
+        "<html><body><input type=password aria-label=\"Pw\" value=\"s3cret\">\
+         <input autocomplete=\"one-time-code\" aria-label=\"Code\" value=\"123456\">\
+         <input aria-label=\"Plain\" value=\"visible\"></body></html>"
+            .into(),
+    )])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-mask", &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(!s.text.contains("s3cret") && !s.text.contains("123456"), "{}", s.text);
+        assert!(s.text.contains("value=\"•••\""), "{}", s.text);
+        assert!(s.text.contains("visible"), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn filled_node_stays_masked() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![(
+        "/a",
+        "<html><body><input aria-label=\"Name\"></body></html>".into(),
+    )])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-filled", &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let line = s.text.lines().find(|l| l.contains("textbox \"Name\"")).unwrap();
+        let rf = line[line.rfind(" [").unwrap() + 2..line.len() - 1].to_owned();
+        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("visible-text")).await?;
+        let node = pool.lookup_ref("t1", &rf)?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("visible-text"), "{}", s.text);
+        pool.mark_filled("t1", node);
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("value=\"•••\"") && !s.text.contains("visible-text"), "{}", s.text);
+        // A new document starts unmasked, even if the node id were reused.
+        pool.navigate("t1", &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let line = s.text.lines().find(|l| l.contains("textbox \"Name\"")).unwrap();
+        assert!(line.contains("value=\"\""), "{line}");
+        let rf = line[line.rfind(" [").unwrap() + 2..line.len() - 1].to_owned();
+        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("again")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("again"), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
