@@ -130,3 +130,16 @@ New codes: `onepassword_unavailable`, `no_match` (as a status, not an error), `n
 - How to mask filled values in snapshots.
 - Zeroizing secrets in memory (nice to have).
 - Whether `op` calls get a timeout (they should; pick one).
+
+## Amendments during implementation (2026-12-22)
+
+These supersede the rules above where they differ.
+
+- **Success words (R4):** besides the error words, a "pending" list keeps a page from counting as signed in: `verification`, `2-step`, `two-step`, `check your`, `approve`, `confirm`, `passkey`, `security key`, `sign in`, `signing in`, `robot`, `choose an account`. A match returns `needs_human`.
+- **Step 0 (R5):** a page with no sign-in fields at step 0 is `logged_in` only if its heading matches neither list; otherwise `needs_human` (e.g. Google's account chooser).
+- **Cooldown (R6):** only a re-asked field kind, a cleared field, or a rejection word (`wrong`, `incorrect`, `try again`, `too many`) after a password or code was submitted starts the 15-minute cooldown. Other error words (`verify`, `unusual`, …) return `needs_human` without one.
+- **Leaving the host:** after at least one step, a page on another host is never typed into. It counts as `logged_in` when it shows no sign-in fields and a plain heading (Google and Apple always leave their sign-in host on success); otherwise `needs_human: page left <host>`.
+- **Unsubmitted fields** Valet typed into are cleared (same document only) whenever a login ends without success, and screenshots wait for the tab lock.
+- **Never twice:** a field kind already typed in a call is never typed again in that call.
+- **Deadline:** one `login` call's sign-in steps stop after 2 minutes (`needs_human: sign-in took too long`).
+- **Duplicate titles:** two matching items with the same title are never chosen between; cooldowns are kept per item id.
