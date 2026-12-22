@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Fake `op` for tests. Protocol is documented in the Task 2 brief.
+d="$FAKE_OP_DIR"
+if [ -n "$FAKE_OP_LOG" ]; then
+  if [ -n "${OP_SERVICE_ACCOUNT_TOKEN+x}" ]; then e=yes; else e=no; fi
+  echo "$* | $e" >> "$FAKE_OP_LOG"
+fi
+case "$1" in
+  read)
+    [ -f "$d/read_sleep" ] && sleep "$(cat "$d/read_sleep")"
+    if [ -f "$d/read_err" ]; then cat "$d/read_err" >&2; exit 1; fi
+    cat "$d/token"; exit 0 ;;
+esac
+if [ "$OP_SERVICE_ACCOUNT_TOKEN" != "$(cat "$d/token")" ]; then
+  echo "invalid service account token" >&2; exit 1
+fi
+if [ "$1 $2" = "item list" ]; then cat "$d/items.json"; exit 0; fi
+if [ "$1 $2" = "item get" ]; then
+  id="$3"
+  case " $* " in
+    *" --otp "*)
+      [ -f "$d/otp-$id" ] || { echo "no OTP" >&2; exit 1; }
+      cat "$d/otp-$id"; exit 0 ;;
+    *" --reveal "*)
+      [ -f "$d/item-$id.json" ] || { echo "item not found" >&2; exit 1; }
+      cat "$d/item-$id.json"; exit 0 ;;
+  esac
+fi
+echo "fake-op: unsupported: $*" >&2; exit 2

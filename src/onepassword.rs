@@ -5,7 +5,10 @@
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
+use crate::config::OpConfig;
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
@@ -126,6 +129,259 @@ pub fn bare_parent_warning(item: &OpItem) -> Option<String> {
         None
     }
 }
+// ---- `op` CLI client ----
+
+/// A secret value. No `Serialize`; `Debug`/`Display` print `***`.
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // Best-effort wipe of the buffer (zeros are valid UTF-8).
+        unsafe {
+            for b in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Credentials {
+    pub username: Option<Secret>,
+    pub password: Option<Secret>,
+}
+
+const LIST_TTL: Duration = Duration::from_secs(60);
+const TOKEN_ENV: &str = "OP_SERVICE_ACCOUNT_TOKEN";
+
+pub struct Op {
+    cfg: OpConfig,
+    binary: PathBuf,
+    extra_env: Vec<(String, String)>,
+    read_timeout: Duration,
+    other_timeout: Duration,
+    token: tokio::sync::Mutex<Option<Secret>>,
+    list: tokio::sync::Mutex<Option<(Instant, Vec<OpItem>)>>,
+}
+
+struct Out {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Replace `ops_…` tokens and the literal cached token with `***`; cap length.
+fn scrub(s: &str, token: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("ops_") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 4..];
+        let n = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(tail.len());
+        if n == 0 {
+            out.push_str("ops_");
+        } else {
+            out.push_str("***");
+        }
+        rest = &tail[n..];
+    }
+    out.push_str(rest);
+    if let Some(t) = token.filter(|t| !t.is_empty()) {
+        out = out.replace(t, "***");
+    }
+    out.trim().chars().take(300).collect()
+}
+
+fn unavailable(msg: &str) -> anyhow::Error {
+    anyhow::anyhow!("onepassword_unavailable: {msg}")
+}
+
+impl Op {
+    pub fn new(cfg: OpConfig) -> Self {
+        let bin = std::env::var_os("VALET_OP").map(PathBuf::from).unwrap_or_else(|| "op".into());
+        Self::new_with_binary(cfg, bin)
+    }
+
+    #[doc(hidden)]
+    pub fn new_with_binary(cfg: OpConfig, binary: PathBuf) -> Self {
+        Self {
+            cfg,
+            binary,
+            extra_env: Vec::new(),
+            read_timeout: Duration::from_secs(60),
+            other_timeout: Duration::from_secs(20),
+            token: tokio::sync::Mutex::new(None),
+            list: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_timeouts(mut self, read: Duration, other: Duration) -> Self {
+        self.read_timeout = read;
+        self.other_timeout = other;
+        self
+    }
+
+    /// Tests: extra env for the child, so no process-wide env is needed.
+    #[doc(hidden)]
+    pub fn with_env(mut self, k: &str, v: &str) -> Self {
+        self.extra_env.push((k.into(), v.into()));
+        self
+    }
+
+    async fn run(&self, args: &[&str], token: Option<&Secret>, timeout: Duration) -> Result<Out> {
+        let mut cmd = tokio::process::Command::new(&self.binary);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        match token {
+            Some(t) => {
+                cmd.env(TOKEN_ENV, t.expose());
+            }
+            None => {
+                cmd.env_remove(TOKEN_ENV);
+            }
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| unavailable(&format!("cannot run op ({})", e.kind())))?;
+        // Dropping the future on timeout drops the child, which kills it.
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Err(_) => Err(unavailable("op timed out")),
+            Ok(Err(e)) => Err(unavailable(&format!("op failed ({})", e.kind()))),
+            Ok(Ok(o)) => Ok(Out {
+                ok: o.status.success(),
+                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+            }),
+        }
+    }
+
+    /// The service-account token, read once through the desktop app and cached.
+    async fn ensure_token(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Secret>>> {
+        let mut g = self.token.lock().await;
+        if g.is_none() {
+            let out = self
+                .run(&["read", "--no-newline", &self.cfg.token_ref], None, self.read_timeout)
+                .await?;
+            if !out.ok {
+                return Err(unavailable(&scrub(&out.stderr, None)));
+            }
+            let t = out.stdout.trim().to_string();
+            if t.is_empty() {
+                return Err(unavailable("op returned an empty token"));
+            }
+            *g = Some(Secret(t));
+        }
+        Ok(g)
+    }
+
+    /// Run an item command with the token in env; errors are scrubbed.
+    async fn item_cmd(&self, args: &[&str]) -> Result<Out> {
+        let g = self.ensure_token().await?;
+        let tok = g.as_ref();
+        let out = self.run(args, tok, self.other_timeout).await?;
+        if !out.ok {
+            // Caller decides whether a failure is meaningful; scrub stderr now.
+            let stderr = scrub(&out.stderr, tok.map(|t| t.expose()));
+            return Ok(Out { ok: false, stdout: String::new(), stderr });
+        }
+        Ok(out)
+    }
+
+    pub async fn items(&self) -> Result<Vec<OpItem>> {
+        let mut c = self.list.lock().await;
+        if let Some((at, v)) = c.as_ref()
+            && at.elapsed() < LIST_TTL
+        {
+            return Ok(v.clone());
+        }
+        let out = self
+            .item_cmd(&["item", "list", "--vault", &self.cfg.vault, "--format", "json"])
+            .await?;
+        if !out.ok {
+            return Err(unavailable(&out.stderr));
+        }
+        let v = parse_item_list(&out.stdout)?;
+        *c = Some((Instant::now(), v.clone()));
+        Ok(v)
+    }
+
+    pub async fn credentials(&self, id: &str) -> Result<Credentials> {
+        let out = self
+            .item_cmd(&["item", "get", id, "--vault", &self.cfg.vault, "--reveal", "--format", "json"])
+            .await?;
+        if !out.ok {
+            return Err(unavailable(&out.stderr));
+        }
+        #[derive(Deserialize)]
+        struct Field {
+            purpose: Option<String>,
+            value: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(default)]
+            fields: Vec<Field>,
+        }
+        // Fixed message: serde errors can quote input, which holds secrets.
+        let item: Item = serde_json::from_str(&out.stdout)
+            .map_err(|_| unavailable("unexpected `op item get` output"))?;
+        let mut c = Credentials { username: None, password: None };
+        for f in item.fields {
+            let (Some(p), Some(v)) = (f.purpose, f.value) else { continue };
+            let slot = match p.as_str() {
+                "USERNAME" => &mut c.username,
+                "PASSWORD" => &mut c.password,
+                _ => continue,
+            };
+            if slot.is_none() && !v.is_empty() {
+                *slot = Some(Secret(v));
+            }
+        }
+        Ok(c)
+    }
+
+    /// Current one-time code; `None` when the item has none.
+    pub async fn otp(&self, id: &str) -> Result<Option<Secret>> {
+        let out = self
+            .item_cmd(&["item", "get", id, "--vault", &self.cfg.vault, "--otp"])
+            .await?;
+        if out.ok {
+            let code = out.stdout.trim().to_string();
+            return Ok(if code.is_empty() { None } else { Some(Secret(code)) });
+        }
+        let low = out.stderr.to_ascii_lowercase();
+        if low.contains("otp") || low.contains("one-time") {
+            Ok(None)
+        } else {
+            Err(unavailable(&out.stderr))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

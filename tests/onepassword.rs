@@ -1,0 +1,122 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use valet::config::OpConfig;
+use valet::onepassword::Op;
+
+const TOKEN: &str = "ops_FAKEtokenForTests0123";
+
+struct Rig {
+    dir: TempDir,
+    bin: PathBuf,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        // Copy the fake into the temp dir so its path identifies the process.
+        let bin = p.join("fake-op");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-op"), &bin).unwrap();
+        std::fs::write(p.join("token"), TOKEN).unwrap();
+        std::fs::write(p.join("items.json"),
+            r#"[{"id":"g1","title":"Google dev","urls":[{"href":"https://accounts.google.com","primary":true}]}]"#).unwrap();
+        std::fs::write(p.join("item-g1.json"), r#"{"id":"g1","title":"Google dev","fields":[
+            {"id":"username","type":"STRING","purpose":"USERNAME","label":"username","value":"dev@example.com"},
+            {"id":"password","type":"CONCEALED","purpose":"PASSWORD","label":"password","value":"hunter2-fixture"},
+            {"id":"notes","type":"STRING","purpose":"NOTES","label":"notes","value":"not a credential"}],
+            "urls":[{"href":"https://accounts.google.com","primary":true}]}"#).unwrap();
+        std::fs::write(p.join("otp-g1"), "123456\n").unwrap();
+        std::fs::write(p.join("item-n1.json"), r#"{"id":"n1","title":"No otp","fields":[],"urls":[]}"#).unwrap();
+        Rig { dir, bin }
+    }
+    fn path(&self, f: &str) -> PathBuf { self.dir.path().join(f) }
+    fn op(&self) -> Op {
+        // Env for the child is set per Op, not process-wide.
+        self.with_env(Op::new_with_binary(OpConfig::default(), self.bin.clone()))
+    }
+    fn with_env(&self, op: Op) -> Op {
+        op.with_env("FAKE_OP_DIR", self.dir.path().to_str().unwrap())
+            .with_env("FAKE_OP_LOG", self.path("log").to_str().unwrap())
+    }
+    fn log(&self) -> String { std::fs::read_to_string(self.path("log")).unwrap_or_default() }
+}
+
+#[tokio::test]
+async fn token_only_in_env() {
+    let r = Rig::new();
+    let op = r.op();
+    op.items().await.unwrap();
+    op.credentials("g1").await.unwrap();
+    let log = r.log();
+    assert!(log.lines().any(|l| l.starts_with("read ") && l.ends_with("| no")), "{log}");
+    let item_lines: Vec<_> = log.lines().filter(|l| l.starts_with("item ")).collect();
+    assert_eq!(item_lines.len(), 2);
+    assert!(item_lines.iter().all(|l| l.ends_with("| yes")), "{log}");
+    assert!(!log.contains(TOKEN));
+}
+
+#[tokio::test]
+async fn reads_username_password_and_otp() {
+    let r = Rig::new();
+    let op = r.op();
+    let c = op.credentials("g1").await.unwrap();
+    assert_eq!(c.username.as_ref().unwrap().expose(), "dev@example.com");
+    assert_eq!(c.password.as_ref().unwrap().expose(), "hunter2-fixture");
+    let dbg = format!("{c:?}");
+    assert!(!dbg.contains("hunter2") && !dbg.contains("dev@example.com"), "{dbg}");
+    let otp = op.otp("g1").await.unwrap().unwrap();
+    assert_eq!(otp.expose(), "123456");
+    assert_eq!(format!("{otp:?}"), "***");
+    assert_eq!(format!("{otp}"), "***");
+}
+
+#[tokio::test]
+async fn token_read_once() {
+    let r = Rig::new();
+    let op = r.op();
+    op.items().await.unwrap();
+    op.items().await.unwrap();
+    assert_eq!(r.log().lines().filter(|l| l.starts_with("read ")).count(), 1);
+}
+
+#[tokio::test]
+async fn missing_op_is_unavailable() {
+    let r = Rig::new();
+    let op = r.with_env(Op::new_with_binary(OpConfig::default(), "/nonexistent/op".into()));
+    let t = Instant::now();
+    let e = op.items().await.unwrap_err().to_string();
+    assert!(e.starts_with("onepassword_unavailable:"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn read_timeout_kills_op() {
+    let r = Rig::new();
+    std::fs::write(r.path("read_sleep"), "30").unwrap();
+    let op = r.op().with_timeouts(Duration::from_secs(1), Duration::from_secs(20));
+    let t = Instant::now();
+    let e = op.items().await.unwrap_err().to_string();
+    assert!(e.starts_with("onepassword_unavailable:"), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(3));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Bracket trick keeps pgrep from matching itself.
+    let dir = r.dir.path().to_string_lossy().replacen('/', "[/]", 1);
+    let out = std::process::Command::new("pgrep").args(["-f", &format!("{dir}/fake-op")]).output().unwrap();
+    assert!(out.stdout.is_empty(), "fake op still running: {}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[tokio::test]
+async fn stderr_is_scrubbed() {
+    let r = Rig::new();
+    std::fs::write(r.path("read_err"), "bad token ops_abcDEF123 for you").unwrap();
+    let e = r.op().items().await.unwrap_err().to_string();
+    assert!(e.starts_with("onepassword_unavailable:"), "{e}");
+    assert!(e.contains("***") && !e.contains("ops_abc"), "{e}");
+}
+
+#[tokio::test]
+async fn no_otp_is_none() {
+    let r = Rig::new();
+    assert!(r.op().otp("n1").await.unwrap().is_none());
+}
