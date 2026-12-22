@@ -617,3 +617,64 @@ async fn filled_node_stays_masked() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn masking_survives_hostile_page_js() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![(
+        "/a",
+        "<html><head><script>document.querySelectorAll = () => []; Array.from = () => [{}];</script></head>\
+         <body><input type=password aria-label=\"Pw\" value=\"s3cret\"></body></html>"
+            .into(),
+    )])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-hostile", &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(!s.text.contains("s3cret"), "{}", s.text);
+        assert!(s.text.contains("textbox \"Pw\""), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn mark_filled_before_first_snapshot_still_masks() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![(
+        "/a",
+        "<html><body><input aria-label=\"Name\" value=\"plainvalue\"></body></html>".into(),
+    )])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-early-mark", &format!("{base}/a")).await?;
+        // No snapshot has been taken: find the node straight through CDP.
+        let h = pool.tab_handle("t1").await?;
+        let ss = Some(h.session.as_str());
+        let doc = h.cdp.call(ss, "DOM.getDocument", json!({ "depth": 0 })).await?;
+        let q = h
+            .cdp
+            .call(ss, "DOM.querySelector", json!({ "nodeId": doc["root"]["nodeId"], "selector": "input" }))
+            .await?;
+        let d = h.cdp.call(ss, "DOM.describeNode", json!({ "nodeId": q["nodeId"] })).await?;
+        pool.mark_filled("t1", d["node"]["backendNodeId"].as_i64().unwrap());
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("value=\"•••\"") && !s.text.contains("plainvalue"), "{}", s.text);
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("value=\"•••\"") && !s.text.contains("plainvalue"), "second: {}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

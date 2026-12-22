@@ -604,10 +604,12 @@ impl BrowserPool {
             if t.doc_loader != loader {
                 t.doc_refs.clear();
             }
-            if t.filled_loader != loader {
+            // Empty: `mark_filled` ran before any snapshot; adopt this
+            // document (cross-document changes clear `filled` themselves).
+            if !t.filled_loader.is_empty() && t.filled_loader != loader {
                 t.filled.clear();
-                t.filled_loader = loader.clone();
             }
+            t.filled_loader = loader.clone();
             t.doc_loader = loader;
             stabilize(t, snap);
             t.refs = snap.refs.clone();
@@ -787,22 +789,12 @@ impl BrowserPool {
     }
 
     /// Backend ids of the main frame's password and one-time-code inputs,
-    /// plus the nodes `mark_filled` recorded. One evaluate, one
-    /// `getProperties` for the elements and one `describeNode` each. Fails
-    /// closed: if the set can't be built there is no snapshot.
+    /// plus the nodes `mark_filled` recorded. Uses the DOM domain, never
+    /// page JavaScript (a page could break `querySelectorAll`). Fails
+    /// closed: any CDP error, or too many fields, means no snapshot.
     async fn masked_nodes(&self, id: &str, h: &TabHandle) -> Result<HashSet<i64>> {
+        const MAX_MASKED: usize = 200;
         let s = Some(h.session.as_str());
-        let r = h
-            .cdp
-            .call(
-                s,
-                "Runtime.evaluate",
-                json!({
-                    "expression": "Array.from(document.querySelectorAll('input[type=password],[autocomplete~=one-time-code]'))",
-                    "objectGroup": "valet-mask",
-                }),
-            )
-            .await?;
         let mut out: HashSet<i64> = self
             .state
             .inner
@@ -812,21 +804,25 @@ impl BrowserPool {
             .get(id)
             .map(|t| t.filled.clone())
             .unwrap_or_default();
-        if let Some(arr) = r["result"]["objectId"].as_str() {
-            let props = h
-                .cdp
-                .call(s, "Runtime.getProperties", json!({ "objectId": arr, "ownProperties": true }))
-                .await?;
-            for p in props["result"].as_array().into_iter().flatten() {
-                let numeric = p["name"].as_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-                let Some(obj) = p["value"]["objectId"].as_str().filter(|_| numeric) else { continue };
-                let d = h.cdp.call(s, "DOM.describeNode", json!({ "objectId": obj })).await?;
-                if let Some(b) = d["node"]["backendNodeId"].as_i64() {
-                    out.insert(b);
-                }
-            }
+        let doc = h.cdp.call(s, "DOM.getDocument", json!({ "depth": 0 })).await?;
+        let root = doc["root"]["nodeId"].as_i64().ok_or_else(|| anyhow!("internal: no document node"))?;
+        let found = h
+            .cdp
+            .call(
+                s,
+                "DOM.querySelectorAll",
+                json!({ "nodeId": root, "selector": "input[type=password i], [autocomplete~=one-time-code i]" }),
+            )
+            .await?;
+        let ids: Vec<i64> = found["nodeIds"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        if ids.len() > MAX_MASKED {
+            bail!("internal: too many sensitive fields to mask");
         }
-        let _ = h.cdp.call(s, "Runtime.releaseObjectGroup", json!({ "objectGroup": "valet-mask" })).await;
+        for nid in ids {
+            let d = h.cdp.call(s, "DOM.describeNode", json!({ "nodeId": nid })).await?;
+            let b = d["node"]["backendNodeId"].as_i64().ok_or_else(|| anyhow!("internal: no backend id for a sensitive field"))?;
+            out.insert(b);
+        }
         Ok(out)
     }
 

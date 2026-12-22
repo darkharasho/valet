@@ -421,3 +421,53 @@ async fn tab_lock_serializes() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn act_type_tolerates_wrapper_focus() {
+    let (base, pool, p) = setup!(
+        "act-wrapper",
+        vec![(
+            "/a",
+            "<html><body><div role=\"combobox\" tabindex=\"0\" aria-label=\"Box\" \
+             onfocus=\"this.querySelector('input').focus()\"><input aria-label=\"Inner\"></div></body></html>"
+                .into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let w = find_ref(&s.text, "combobox \"Box\"");
+        act(&pool, "t1", &w, Action::Type, Some("hello")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("hello"), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn secret_type_masks_before_typing_even_if_it_fails() {
+    let (base, pool, p) = setup!(
+        "act-secret-order",
+        vec![("/a", "<html><body><input aria-label=\"Locked\" value=\"seekrit\" disabled></body></html>".into())]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("seekrit"), "{}", s.text);
+        let rf = find_ref(&s.text, "textbox \"Locked\"");
+        let node = pool.lookup_ref("t1", &rf)?;
+        let h = pool.tab_handle("t1").await?;
+        let _lock = pool.lock_tab("t1").await?;
+        let e = valet::actions::type_text(&pool, "t1", &h, node, "x", true, true).await;
+        assert!(e.is_err(), "typing into a disabled field should fail");
+        let s = pool.snapshot("t1").await?;
+        assert!(!s.text.contains("seekrit") && s.text.contains("value=\"•••\""), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

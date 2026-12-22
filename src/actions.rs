@@ -138,7 +138,8 @@ async fn call_on(h: &TabHandle, object: &str, func: &str, args: Vec<Value>) -> R
 
 /// Hit-tested left click on a node. Checks the document is still the one
 /// the refs came from. Does not take the tab lock (see `BrowserPool::lock_tab`).
-pub(crate) async fn click_node(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64) -> Result<()> {
+#[doc(hidden)]
+pub async fn click_node(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64) -> Result<()> {
     let (x, y) = click_point(h, node).await?;
     pool.verify_document(tab, h).await?;
     mouse(h, "mouseMoved", x, y, json!({})).await?;
@@ -148,22 +149,46 @@ pub(crate) async fn click_node(pool: &BrowserPool, tab: &str, h: &TabHandle, nod
     Ok(())
 }
 
-/// Replace a field's text: focus it, select what is there, check the focus
-/// really landed on this element in the top frame, then insert the text.
-/// Does not take the tab lock.
-pub(crate) async fn type_text(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, text: &str) -> Result<()> {
+/// Replace a field's text: focus it, select what is there, check where the
+/// focus landed, then insert the text. Does not take the tab lock.
+///
+/// `strict` (login): the element itself must be the active element in the
+/// top frame. Not strict (`act type`): focus must be in the top frame on the
+/// element or inside it (an ARIA combobox wrapper hands focus to its input).
+/// `secret`: the node is marked filled (masked in snapshots) BEFORE the
+/// text goes in, so no snapshot can show it even if typing then fails.
+#[doc(hidden)]
+pub async fn type_text(
+    pool: &BrowserPool,
+    tab: &str,
+    h: &TabHandle,
+    node: i64,
+    text: &str,
+    strict: bool,
+    secret: bool,
+) -> Result<()> {
     let s = Some(h.session.as_str());
     pool.verify_document(tab, h).await?;
+    if secret {
+        pool.mark_filled(tab, node);
+    }
     h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
     let obj = resolve(h, node).await?;
     let focused = call_on(
         h,
         &obj,
-        "function() { const w = this.ownerDocument.defaultView; \
+        "function(strict) { const w = this.ownerDocument.defaultView; \
          if (!w || w !== w.top) return false; \
          if (this.isContentEditable) document.getSelection().selectAllChildren(this); else this.select?.(); \
-         return this.getRootNode().activeElement === this; }",
-        vec![],
+         if (strict) return this.getRootNode().activeElement === this; \
+         let a = document.activeElement; \
+         while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
+         if (!a) return false; \
+         if (a === this) return true; \
+         if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') return false; \
+         for (let n = a; n; n = n.parentNode || n.host) if (n === this) return true; \
+         return false; }",
+        vec![json!(strict)],
     )
     .await?;
     if focused != json!(true) {
@@ -174,8 +199,8 @@ pub(crate) async fn type_text(pool: &BrowserPool, tab: &str, h: &TabHandle, node
 }
 
 /// Press Enter in whatever has focus. Does not take the tab lock.
-#[allow(dead_code)] // used by `login` (next task)
-pub(crate) async fn press_enter(pool: &BrowserPool, tab: &str, h: &TabHandle) -> Result<()> {
+#[doc(hidden)]
+pub async fn press_enter(pool: &BrowserPool, tab: &str, h: &TabHandle) -> Result<()> {
     pool.verify_document(tab, h).await?;
     let key = json!({ "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13 });
     let mut down = key.clone();
@@ -194,7 +219,7 @@ async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action
         Action::Click => click_node(pool, tab, h, node).await?,
         Action::Type => {
             let v = value.ok_or_else(|| anyhow!("bad_request: type needs value"))?;
-            type_text(pool, tab, h, node, v).await?;
+            type_text(pool, tab, h, node, v, false, false).await?;
         }
         Action::Select => {
             let v = value.ok_or_else(|| anyhow!("bad_request: select needs value"))?;
