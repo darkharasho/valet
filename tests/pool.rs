@@ -153,3 +153,152 @@ async fn slow_page_times_out() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn watchers_do_not_leak() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-watch", &format!("{base}/a")).await?;
+        for i in 2..=5 {
+            let t = pool.open("pool-watch", &format!("{base}/a")).await?;
+            assert_eq!(t.tab, format!("t{i}"));
+            pool.close(&t.tab).await?;
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        while pool.watcher_count() != 1 && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(pool.watcher_count(), 1);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_opens_and_tabs() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = std::sync::Arc::new(BrowserPool::new(Display::Headless));
+    let mut jobs = vec![];
+    for _ in 0..4 {
+        let (p, u) = (pool.clone(), format!("{base}/a"));
+        jobs.push(tokio::spawn(async move { p.open("pool-conc", &u).await.map(|i| i.tab) }));
+    }
+    let mut lists = vec![];
+    for _ in 0..4 {
+        let p = pool.clone();
+        lists.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.tabs().await
+        }));
+    }
+    let r: anyhow::Result<()> = async {
+        let mut ids = vec![];
+        for j in jobs {
+            ids.push(j.await??);
+        }
+        for l in lists {
+            l.await??;
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        let mut targets = vec![];
+        for id in &ids {
+            targets.push(pool.tab_handle(id).await?.target);
+        }
+        targets.sort();
+        targets.dedup();
+        assert_eq!(targets.len(), 4, "{targets:?}");
+        assert_eq!(pool.tabs().await?.len(), 4);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn launch_on_one_profile_does_not_block_another() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = std::sync::Arc::new(BrowserPool::new(Display::Headless));
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-lock-a", &format!("{base}/a")).await?;
+        let (p, u) = (pool.clone(), format!("{base}/a"));
+        let b = tokio::spawn(async move { p.open("pool-lock-b", &u).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        pool.open("pool-lock-a", &format!("{base}/a")).await?;
+        assert!(!b.is_finished(), "profile A waited for profile B's launch");
+        b.await??;
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn bad_url_is_navigation_failed() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-badurl", &format!("{base}/a")).await?;
+        let e = pool.navigate("t1", "not a url").await.unwrap_err();
+        assert!(e.to_string().starts_with("navigation_failed:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn push_state_clears_refs() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-push", &format!("{base}/a")).await?;
+        let snap = pool.snapshot("t1").await?;
+        let r = snap.refs.keys().next().expect("a ref").clone();
+        assert!(pool.lookup_ref("t1", &r).is_ok());
+        let h = pool.tab_handle("t1").await?;
+        h.cdp
+            .call(Some(&h.session), "Runtime.evaluate", json!({"expression": "history.pushState({}, '', '/pushed')"}))
+            .await?;
+        let end = std::time::Instant::now() + Duration::from_secs(3);
+        let err = loop {
+            match pool.lookup_ref("t1", &r) {
+                Err(e) => break e,
+                Ok(_) if std::time::Instant::now() > end => panic!("ref never went stale"),
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        assert!(err.to_string().starts_with("stale_ref:"), "{err}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

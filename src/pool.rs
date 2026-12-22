@@ -9,7 +9,7 @@ use base64::Engine;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,23 @@ struct Tab {
     cdp: Arc<Cdp>,
     refs: HashMap<String, i64>,
     refs_url: String,
+    /// Ref-map watcher; aborted when the tab is forgotten.
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Counts live watcher tasks (decrements when the task ends or is aborted).
+struct WatcherGuard(Arc<AtomicUsize>);
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +91,7 @@ struct Inner {
 struct State {
     inner: Mutex<Inner>,
     counter: AtomicU64,
+    watchers: Arc<AtomicUsize>,
 }
 
 pub struct BrowserPool {
@@ -81,7 +99,8 @@ pub struct BrowserPool {
     /// How long `navigate`/`open` wait for a page to settle.
     pub settle_max: Duration,
     browsers: Mutex<HashMap<String, Arc<Entry>>>,
-    launch: tokio::sync::Mutex<()>,
+    /// One lock per profile: serializes launch and tab creation/registration.
+    profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     state: Arc<State>,
 }
 
@@ -105,7 +124,7 @@ impl BrowserPool {
             display,
             settle_max: Duration::from_secs(30),
             browsers: Mutex::new(HashMap::new()),
-            launch: tokio::sync::Mutex::new(()),
+            profile_locks: Mutex::new(HashMap::new()),
             state: Arc::new(State::default()),
         }
     }
@@ -115,6 +134,16 @@ impl BrowserPool {
     pub fn browser_pid(&self, profile: &str) -> Option<u32> {
         let e = self.browsers.lock().unwrap().get(profile).cloned()?;
         e.browser.lock().unwrap().as_ref().map(Browser::pid)
+    }
+
+    /// Number of live ref-map watcher tasks (tests check they don't leak).
+    #[doc(hidden)]
+    pub fn watcher_count(&self) -> usize {
+        self.state.watchers.load(Ordering::SeqCst)
+    }
+
+    fn profile_lock(&self, profile: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.profile_locks.lock().unwrap().entry(profile.to_owned()).or_default().clone()
     }
 
     // ---- browsers -------------------------------------------------------
@@ -151,9 +180,8 @@ impl BrowserPool {
     }
 
     /// The profile's live browser, launching it if needed. The bool is true
-    /// when it was just launched.
+    /// when it was just launched. The caller holds the profile lock.
     async fn browser_for(&self, profile: &str) -> Result<(Arc<Entry>, bool)> {
-        let _launching = self.launch.lock().await;
         let existing = self.browsers.lock().unwrap().get(profile).cloned();
         if let Some(e) = existing {
             if e.alive() {
@@ -186,7 +214,7 @@ impl BrowserPool {
     // ---- tabs -----------------------------------------------------------
 
     /// Attach to a page target and prepare it; returns the session id.
-    async fn setup_page(entry: &Entry, target: &str) -> Result<String> {
+    async fn setup_page(entry: &Entry, target: &str) -> Result<(String, String)> {
         let session = entry.cdp.attach(target).await?;
         let s = Some(session.as_str());
         entry.cdp.call(s, "Page.enable", json!({})).await?;
@@ -194,49 +222,66 @@ impl BrowserPool {
         if let Some(ua) = &entry.ua {
             entry.cdp.call(s, "Emulation.setUserAgentOverride", json!({ "userAgent": ua })).await?;
         }
-        Ok(session)
+        let tree = entry.cdp.call(s, "Page.getFrameTree", json!({})).await?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
+        Ok((session, frame))
     }
 
     /// Record a page as a Valet tab and watch it for navigations.
-    fn register(&self, profile: &str, entry: &Entry, target: &str, session: String) -> String {
+    fn register(&self, profile: &str, entry: &Entry, target: &str, session: String, main_frame: String) -> String {
         let id = format!("t{}", self.state.counter.fetch_add(1, Ordering::SeqCst) + 1);
+        // A top-level navigation (or pushState/hash change) to a new URL
+        // invalidates the ref map.
+        let mut rx = entry.cdp.events();
+        let weak = Arc::downgrade(&self.state);
+        let tab_id = id.clone();
+        let sess = session.clone();
+        self.state.watchers.fetch_add(1, Ordering::SeqCst);
+        let guard = WatcherGuard(self.state.watchers.clone());
+        let watcher = tokio::spawn(async move {
+            let _guard = guard;
+            let mut main = main_frame;
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                };
+                if ev.session.as_deref() != Some(sess.as_str()) {
+                    continue;
+                }
+                let url = match ev.method.as_str() {
+                    "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
+                        main = ev.params["frame"]["id"].as_str().unwrap_or_default().to_owned();
+                        ev.params["frame"]["url"].as_str().unwrap_or_default().to_owned()
+                    }
+                    "Page.navigatedWithinDocument" if ev.params["frameId"].as_str() == Some(main.as_str()) => {
+                        ev.params["url"].as_str().unwrap_or_default().to_owned()
+                    }
+                    _ => continue,
+                };
+                let Some(state) = weak.upgrade() else { break };
+                let mut inner = state.inner.lock().unwrap();
+                if let Some(tab) = inner.tabs.get_mut(&tab_id)
+                    && tab.refs_url != url
+                {
+                    tab.refs.clear();
+                    tab.refs_url.clear();
+                }
+            }
+        });
         self.state.inner.lock().unwrap().tabs.insert(
             id.clone(),
             Tab {
                 profile: profile.to_owned(),
                 target: target.to_owned(),
-                session: session.clone(),
+                session,
                 cdp: entry.cdp.clone(),
                 refs: HashMap::new(),
                 refs_url: String::new(),
+                watcher,
             },
         );
-        // A top-level navigation to a new URL invalidates the ref map.
-        let mut rx = entry.cdp.events();
-        let weak = Arc::downgrade(&self.state);
-        let tab_id = id.clone();
-        tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev)
-                        if ev.method == "Page.frameNavigated"
-                            && ev.session.as_deref() == Some(session.as_str())
-                            && ev.params["frame"]["parentId"].is_null() =>
-                    {
-                        let Some(state) = weak.upgrade() else { break };
-                        let url = ev.params["frame"]["url"].as_str().unwrap_or_default();
-                        let mut inner = state.inner.lock().unwrap();
-                        let Some(tab) = inner.tabs.get_mut(&tab_id) else { break };
-                        if tab.refs_url != url {
-                            tab.refs.clear();
-                            tab.refs_url.clear();
-                        }
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => break,
-                }
-            }
-        });
         id
     }
 
@@ -295,8 +340,8 @@ impl BrowserPool {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn lookup_ref(&self, tab: &str, r: &str) -> Result<i64> {
+    #[doc(hidden)]
+    pub fn lookup_ref(&self, tab: &str, r: &str) -> Result<i64> {
         let inner = self.state.inner.lock().unwrap();
         let t = inner.tabs.get(tab).ok_or_else(|| anyhow!("unknown_tab: no tab '{tab}'"))?;
         t.refs
@@ -328,15 +373,29 @@ impl BrowserPool {
         if !crate::paths::valid_profile_name(profile) {
             bail!("invalid_profile: '{profile}' (use a-z, 0-9, '-'; max 32; no leading '-')");
         }
+        // Launch, target creation and registration are one step per profile.
+        let lock = self.profile_lock(profile);
+        let guard = lock.lock().await;
         let (entry, fresh) = self.browser_for(profile).await?;
-        let r = self.open_in(profile, &entry, fresh, url).await;
+        let created = self.create_tab(profile, &entry, fresh).await;
+        drop(guard);
+        let r = async {
+            let id = created?;
+            let h = self.tab_handle(&id).await?;
+            if url != "about:blank" {
+                self.go(&id, &h, url).await?;
+            }
+            self.info(&id, &h).await
+        }
+        .await;
         match r {
             Ok(i) => Ok(i),
             Err(e) => Err(self.fail(profile, &entry.cdp, e).await),
         }
     }
 
-    async fn open_in(&self, profile: &str, entry: &Arc<Entry>, fresh: bool, url: &str) -> Result<TabInfo> {
+    /// Find or create a page and register it. Caller holds the profile lock.
+    async fn create_tab(&self, profile: &str, entry: &Arc<Entry>, fresh: bool) -> Result<String> {
         let target = if fresh {
             // Adopt the page the browser started with.
             let end = Instant::now() + Duration::from_secs(5);
@@ -353,18 +412,15 @@ impl BrowserPool {
             let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
             r["targetId"].as_str().context("no targetId")?.to_owned()
         };
-        let session = Self::setup_page(entry, &target).await?;
-        let id = self.register(profile, entry, &target, session);
-        let h = self.tab_handle(&id).await?;
-        if url != "about:blank" {
-            self.go(&id, &h, url).await?;
-        }
-        self.info(&id, &h).await
+        let (session, frame) = Self::setup_page(entry, &target).await?;
+        Ok(self.register(profile, entry, &target, session, frame))
     }
 
     /// Navigate, clear refs, wait to settle. Returns whether it settled.
     async fn go(&self, id: &str, h: &TabHandle, url: &str) -> Result<bool> {
-        let r = h.cdp.call(Some(&h.session), "Page.navigate", json!({ "url": url })).await?;
+        let r = h.cdp.call(Some(&h.session), "Page.navigate", json!({ "url": url })).await.map_err(|e| {
+            if e.to_string().contains("connection closed") { e } else { anyhow!("navigation_failed: {e} ({url})") }
+        })?;
         if let Some(err) = r["errorText"].as_str() {
             bail!("navigation_failed: {err} ({url})");
         }
@@ -440,6 +496,9 @@ impl BrowserPool {
         let entries: Vec<(String, Arc<Entry>)> =
             self.browsers.lock().unwrap().iter().map(|(p, e)| (p.clone(), e.clone())).collect();
         for (profile, entry) in entries {
+            // No tab creation on this profile while we scan and register.
+            let lock = self.profile_lock(&profile);
+            let _g = lock.lock().await;
             if !entry.alive() {
                 self.drop_browser(&profile, &entry.cdp).await;
                 continue;
@@ -481,8 +540,8 @@ impl BrowserPool {
                 inner.tabs.values().filter(|t| t.profile == profile).map(|t| t.target.clone()).collect()
             };
             for (target, _, _) in pages.iter().filter(|(t, _, _)| !known.contains(t)) {
-                if let Ok(session) = Self::setup_page(&entry, target).await {
-                    self.register(&profile, &entry, target, session);
+                if let Ok((session, frame)) = Self::setup_page(&entry, target).await {
+                    self.register(&profile, &entry, target, session, frame);
                 }
             }
         }
