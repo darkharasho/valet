@@ -5,10 +5,8 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::cdp::Cdp;
 use crate::pool::{BrowserPool, TabHandle};
 use crate::snapshot;
 
@@ -22,18 +20,16 @@ pub enum Action {
     Upload,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DialogInfo {
-    pub kind: String,
-    pub message: String,
-    pub accepted: bool,
-}
+pub use crate::pool::DialogInfo;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActResult {
     pub diff: String,
     pub url: String,
+    /// The most recent dialog answered (see `dialogs` for all of them).
     pub dialog: Option<DialogInfo>,
+    /// Every dialog answered on the tab since it was last reported.
+    pub dialogs: Vec<DialogInfo>,
     pub opened_tabs: Vec<String>,
 }
 
@@ -210,33 +206,6 @@ async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action
     Ok(())
 }
 
-/// Answer JavaScript dialogs for one session until aborted.
-fn spawn_dialog_handler(cdp: Arc<Cdp>, session: String, out: Arc<Mutex<Option<DialogInfo>>>) -> tokio::task::JoinHandle<()> {
-    let mut rx = cdp.events();
-    tokio::spawn(async move {
-        loop {
-            let ev = match rx.recv().await {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            };
-            if ev.method != "Page.javascriptDialogOpening" || ev.session.as_deref() != Some(session.as_str()) {
-                continue;
-            }
-            let kind = ev.params["type"].as_str().unwrap_or_default().to_owned();
-            let accepted = kind == "alert" || kind == "beforeunload";
-            *out.lock().unwrap() = Some(DialogInfo {
-                kind,
-                message: ev.params["message"].as_str().unwrap_or_default().to_owned(),
-                accepted,
-            });
-            let _ = cdp
-                .call(Some(&session), "Page.handleJavaScriptDialog", json!({ "accept": accepted }))
-                .await;
-        }
-    })
-}
-
 pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: Option<&str>) -> Result<ActResult> {
     let h = pool.tab_handle(tab).await?;
     let node = pool.lookup_ref(tab, r)?;
@@ -247,27 +216,27 @@ pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: 
     let res: Result<ActResult> = async {
         let before: HashSet<String> = pool.tabs().await?.into_iter().map(|t| t.tab).collect();
         let old_text = pool.last_snapshot_text(tab);
-        let dialog = Arc::new(Mutex::new(None));
-        // Subscribed before acting; a dialog blocks the click that opened it.
-        let handler = spawn_dialog_handler(h.cdp.clone(), h.session.clone(), dialog.clone());
-        let out = async {
-            perform(pool, tab, &h, node, action, value).await?;
-            crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
-            let snap = pool.snapshot(tab).await?;
-            let v = h
-                .cdp
-                .call(Some(&h.session), "Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }))
-                .await?;
-            Ok::<_, anyhow::Error>((snap, v["result"]["value"].as_str().unwrap_or_default().to_owned()))
-        }
-        .await;
-        handler.abort();
-        let (snap, url) = out?;
+        // Dialogs are answered by the tab's watcher (a dialog blocks the
+        // click that opened it); collected below.
+        perform(pool, tab, &h, node, action, value).await?;
+        crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
+        let snap = pool.snapshot_raw(tab).await?;
+        let v = h
+            .cdp
+            .call(Some(&h.session), "Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }))
+            .await?;
+        let url = v["result"]["value"].as_str().unwrap_or_default().to_owned();
         let mut opened: Vec<String> =
             pool.tabs().await?.into_iter().map(|t| t.tab).filter(|t| !before.contains(t)).collect();
         opened.sort_by_key(|t| t.trim_start_matches('t').parse::<u64>().unwrap_or(u64::MAX));
-        let dialog = dialog.lock().unwrap().take();
-        Ok(ActResult { diff: snapshot::diff(&old_text, &snap.text), url, dialog, opened_tabs: opened })
+        let dialogs = pool.take_dialogs(tab);
+        Ok(ActResult {
+            diff: snapshot::diff(&old_text, &snap.text),
+            url,
+            dialog: dialogs.last().cloned(),
+            dialogs,
+            opened_tabs: opened,
+        })
     }
     .await;
     match res {

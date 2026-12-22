@@ -21,17 +21,53 @@ pub fn snapshot_text(r: &Value) -> &str {
     s(&r["text"])
 }
 
-/// Output lines of an `act` result: the diff, then any dialog and opened tabs.
+fn dialog_line(d: &Value) -> String {
+    let verdict = if d["accepted"].as_bool() == Some(true) { "accepted" } else { "dismissed" };
+    format!("dialog: {} \"{}\" ({verdict})", s(&d["kind"]), s(&d["message"]))
+}
+
+/// Dialog lines of a result: `dialogs`, or the single `dialog` of older daemons.
+fn dialogs_lines(r: &Value) -> Vec<String> {
+    match r["dialogs"].as_array() {
+        Some(all) => all.iter().map(dialog_line).collect(),
+        None => r["dialog"].as_object().map(|_| dialog_line(&r["dialog"])).into_iter().collect(),
+    }
+}
+
+/// Output lines of an `open` result: the tab line, then any dialogs.
+pub fn open_lines(r: &Value) -> Vec<String> {
+    let mut lines = vec![tab_line(r)];
+    lines.extend(dialogs_lines(r));
+    lines
+}
+
+/// Output lines of an `act` result: the diff, then any dialogs and opened tabs.
 pub fn act_lines(r: &Value) -> Vec<String> {
     let mut lines = vec![s(&r["diff"]).to_owned()];
-    if let Some(d) = r["dialog"].as_object() {
-        let msg = d.get("message").map(s).unwrap_or("");
-        let kind = d.get("kind").map(s).unwrap_or("");
-        let verdict = if d.get("accepted").and_then(Value::as_bool) == Some(true) { "accepted" } else { "dismissed" };
-        lines.push(format!("dialog: {kind} \"{msg}\" ({verdict})"));
-    }
+    lines.extend(dialogs_lines(r));
     for t in r["opened_tabs"].as_array().into_iter().flatten() {
         lines.push(format!("opened: {}", t.as_str().map(str::to_owned).unwrap_or_else(|| s(&t["tab"]).to_owned())));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn act_lists_every_dialog() {
+        let d1 = json!({"kind": "alert", "message": "a", "accepted": true});
+        let d2 = json!({"kind": "confirm", "message": "b", "accepted": false});
+        let r = json!({"diff": "(no change)", "dialog": d2, "dialogs": [d1, d2], "opened_tabs": ["t2"]});
+        assert_eq!(
+            act_lines(&r),
+            ["(no change)", "dialog: alert \"a\" (accepted)", "dialog: confirm \"b\" (dismissed)", "opened: t2"]
+        );
+        let old = json!({"diff": "x", "dialog": d1, "opened_tabs": []});
+        assert_eq!(act_lines(&old), ["x", "dialog: alert \"a\" (accepted)"]);
+        let open = json!({"tab": "t1", "url": "u", "title": "T", "dialogs": [d1]});
+        assert_eq!(open_lines(&open), ["t1  u  T", "dialog: alert \"a\" (accepted)"]);
+    }
 }

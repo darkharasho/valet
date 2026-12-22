@@ -13,9 +13,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+type Pending = Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+/// Removes a call's waiter if the call is dropped (e.g. by a timeout)
+/// before its reply arrives.
+struct PendingGuard<'a>(&'a Pending, u64);
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
+}
 
 /// A protocol event (a message without an id).
 #[derive(Debug, Clone)]
@@ -41,7 +51,7 @@ impl Cdp {
         let mut sink = pipe::Sender::from_owned_fd(to_browser).context("debugging pipe (write end)")?;
         let mut stream = pipe::Receiver::from_owned_fd(from_browser).context("debugging pipe (read end)")?;
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             while let Some(text) = rx.recv().await {
@@ -89,7 +99,8 @@ impl Cdp {
                         }
                         continue;
                     };
-                    if let Some(waiter) = reader_pending.lock().await.remove(&id) {
+                    let waiter = reader_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                    if let Some(waiter) = waiter {
                         let res = match v.get("error") {
                             Some(e) => Err(anyhow!("CDP error: {e}")),
                             None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
@@ -104,7 +115,8 @@ impl Cdp {
             }
             // Pipe closed: fail everyone still waiting.
             reader_closed.store(true, Ordering::SeqCst);
-            for (_, w) in reader_pending.lock().await.drain() {
+            let waiters: Vec<_> = reader_pending.lock().unwrap_or_else(|p| p.into_inner()).drain().collect();
+            for (_, w) in waiters {
                 let _ = w.send(Err(anyhow!("DevTools connection closed")));
             }
         });
@@ -133,7 +145,8 @@ impl Cdp {
             bail!("DevTools connection closed");
         }
         let (otx, orx) = oneshot::channel();
-        self.pending.lock().await.insert(id, otx);
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).insert(id, otx);
+        let _guard = PendingGuard(&self.pending, id);
         self.tx.send(msg.to_string()).map_err(|_| anyhow!("DevTools connection closed"))?;
         // Poll so a dead pipe fails fast instead of waiting out the timeout
         // (the reader may have drained `pending` just before we inserted).
@@ -144,11 +157,9 @@ impl Cdp {
                 Ok(res) => return res.map_err(|_| anyhow!("DevTools connection closed"))?,
                 Err(_) => {
                     if self.closed() {
-                        self.pending.lock().await.remove(&id);
                         bail!("DevTools connection closed");
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        self.pending.lock().await.remove(&id);
                         bail!("{method} timed out");
                     }
                 }

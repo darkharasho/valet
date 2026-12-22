@@ -303,3 +303,98 @@ async fn click_inside_shadow_root() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn dialogs_on_load_are_dismissed_and_reported() {
+    let (base, pool, p) = setup!(
+        "act-load-alert",
+        vec![
+            ("/a", "<html><body><h1>A</h1><script>alert('loaded')</script></body></html>".into()),
+            ("/b", "<html><body><h1>B</h1><script>confirm('sure?')</script></body></html>".into()),
+            ("/c", "<html><body><h1>C</h1><script>setTimeout(() => alert('later'), 1500)</script></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        let quick = std::time::Duration::from_secs(10);
+        let info = tokio::time::timeout(quick, pool.open(p, &format!("{base}/a"))).await??;
+        assert_eq!(info.dialogs.len(), 1, "{info:?}");
+        assert_eq!((info.dialogs[0].kind.as_str(), info.dialogs[0].message.as_str(), info.dialogs[0].accepted), ("alert", "loaded", true));
+        let snap = tokio::time::timeout(quick, pool.navigate("t1", &format!("{base}/b"))).await??;
+        let lines: Vec<&str> = snap.text.lines().collect();
+        assert!(lines[0].starts_with("# Page content from"), "{}", snap.text);
+        assert_eq!(lines[1], "# Dialog dismissed: confirm \"sure?\"", "{}", snap.text);
+        assert!(snap.text.contains("heading \"B\""), "{}", snap.text);
+        // Reported once.
+        let again = tokio::time::timeout(quick, pool.snapshot("t1")).await??;
+        assert!(!again.text.contains("# Dialog"), "{}", again.text);
+        // A timer alert between calls shows up in the next snapshot.
+        let snap = tokio::time::timeout(quick, pool.navigate("t1", &format!("{base}/c"))).await??;
+        assert!(!snap.text.contains("# Dialog"), "{}", snap.text);
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert!(tokio::time::timeout(quick, pool.tabs()).await??.iter().any(|t| t.tab == "t1"));
+        let snap = tokio::time::timeout(quick, pool.snapshot("t1")).await??;
+        assert!(snap.text.contains("# Dialog dismissed: alert \"later\""), "{}", snap.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn beforeunload_does_not_block_navigation() {
+    let (base, pool, p) = setup!(
+        "act-beforeunload",
+        vec![
+            (
+                "/a",
+                "<html><body><input aria-label=\"Draft\"><script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; })</script></body></html>".into()
+            ),
+            ("/b", "<html><body><h1>Left</h1></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        // Clicking and typing give the page the user activation that
+        // beforeunload prompts need.
+        let draft = find_ref(&s.text, "textbox \"Draft\"");
+        act(&pool, "t1", &draft, Action::Click, None).await?;
+        act(&pool, "t1", &draft, Action::Type, Some("unsaved")).await?;
+        let started = std::time::Instant::now();
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(15), pool.navigate("t1", &format!("{base}/b"))).await??;
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "slow: {:?}", started.elapsed());
+        assert!(snap.text.contains("heading \"Left\""), "{}", snap.text);
+        assert!(snap.text.contains("# Dialog dismissed: beforeunload"), "{}", snap.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn busy_tab_does_not_stall_tabs() {
+    let (base, pool, p) = setup!(
+        "act-busy",
+        vec![
+            ("/a", "<html><head><title>Fine</title></head><body>ok</body></html>".into()),
+            ("/busy", "<html><head><title>Busy</title></head><body><script>setTimeout(() => { for (;;) {} }, 2000)</script></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/busy")).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let started = std::time::Instant::now();
+        let tabs = pool.tabs().await?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "tabs() took {:?}", started.elapsed());
+        assert_eq!(tabs.len(), 2, "{tabs:?}");
+        assert_eq!(tabs[0].title, "Fine");
+        assert!(tabs[1].url.ends_with("/busy"), "{tabs:?}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

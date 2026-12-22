@@ -46,7 +46,7 @@ fn text_result(text: impl Into<String>, is_error: bool) -> Value {
 fn render(tool: &str, r: &Value) -> Value {
     match tool {
         "screenshot" => json!({"content":[{"type":"image","data":r["png_base64"].as_str().unwrap_or(""),"mimeType":"image/png"}]}),
-        "open" => text_result(format::tab_line(r), false),
+        "open" => text_result(format::open_lines(r).join("\n"), false),
         "tabs" => text_result(format::tabs_lines(r).join("\n"), false),
         "snapshot" | "navigate" => {
             let mut t = format::snapshot_text(r).to_owned();

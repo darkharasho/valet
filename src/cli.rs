@@ -99,7 +99,7 @@ async fn go(cmd: Remote, json_out: bool, token: String) -> Result<()> {
 
 fn print_plain(cmd: &Remote, r: &Value) {
     match cmd {
-        Remote::Open { .. } => println!("{}", format::tab_line(r)),
+        Remote::Open { .. } => format::open_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Tabs => format::tabs_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Snapshot { .. } | Remote::Navigate { .. } => {
             println!("{}", format::snapshot_text(r));

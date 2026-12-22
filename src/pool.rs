@@ -23,6 +23,41 @@ pub struct TabInfo {
     pub profile: String,
     pub url: String,
     pub title: String,
+    /// Dialogs dismissed while opening the tab (`open` only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<DialogInfo>,
+}
+
+/// A JavaScript dialog Valet answered: alerts and `beforeunload` are
+/// accepted, confirms and prompts cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DialogInfo {
+    pub kind: String,
+    pub message: String,
+    pub accepted: bool,
+}
+
+/// `# Dialog dismissed: <kind> "<message>"` lines, one per dialog.
+fn dialog_lines(dialogs: &[DialogInfo]) -> String {
+    dialogs
+        .iter()
+        .map(|d| {
+            let msg: String = d.message.chars().take(300).collect();
+            format!("# Dialog dismissed: {} {msg:?}\n", d.kind)
+        })
+        .collect()
+}
+
+/// Insert dialog lines right after the snapshot's first (header) line.
+fn with_dialogs(text: &str, dialogs: &[DialogInfo]) -> String {
+    if dialogs.is_empty() {
+        return text.to_owned();
+    }
+    let (head, rest) = match text.find('\n') {
+        Some(i) => text.split_at(i + 1),
+        None => (text, ""),
+    };
+    format!("{head}{}{rest}", dialog_lines(dialogs))
 }
 
 /// What a command needs to talk to one tab.
@@ -71,6 +106,8 @@ struct Tab {
     doc_refs: HashMap<i64, String>,
     /// Text of the tab's latest snapshot (what the agent last saw).
     last_text: String,
+    /// Dialogs dismissed since they were last reported.
+    dialogs: Vec<DialogInfo>,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -192,6 +229,9 @@ pub fn check_url(url: &str) -> Result<()> {
     }
 }
 
+/// How long `tabs` waits for one tab to report its URL and title.
+const TAB_INFO_WAIT: Duration = Duration::from_secs(2);
+
 fn tab_num(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
 }
@@ -306,6 +346,7 @@ impl BrowserPool {
         // invalidates the ref map.
         let mut rx = entry.cdp.events();
         let weak = Arc::downgrade(&self.state);
+        let weak_cdp = Arc::downgrade(&entry.cdp);
         let tab_id = id.clone();
         let sess = session.clone();
         self.state.watchers.fetch_add(1, Ordering::SeqCst);
@@ -327,6 +368,24 @@ impl BrowserPool {
                     Err(_) => break,
                 };
                 if ev.session.as_deref() != Some(sess.as_str()) {
+                    continue;
+                }
+                if ev.method == "Page.javascriptDialogOpening" {
+                    // A dialog blocks the page (and every evaluate on it):
+                    // answer it at once, whoever is waiting, and keep a note.
+                    let kind = ev.params["type"].as_str().unwrap_or_default().to_owned();
+                    let accepted = kind == "alert" || kind == "beforeunload";
+                    let message = ev.params["message"].as_str().unwrap_or_default().to_owned();
+                    if let Some(cdp) = weak_cdp.upgrade() {
+                        let s = sess.clone();
+                        tokio::spawn(async move {
+                            let _ = cdp.call(Some(&s), "Page.handleJavaScriptDialog", json!({ "accept": accepted })).await;
+                        });
+                    }
+                    let Some(state) = weak.upgrade() else { break };
+                    if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
+                        tab.dialogs.push(DialogInfo { kind, message, accepted });
+                    }
                     continue;
                 }
                 // `Some(loader)`: a new document committed. `None` with a url:
@@ -375,6 +434,7 @@ impl BrowserPool {
                 doc_loader: String::new(),
                 doc_refs: HashMap::new(),
                 last_text: String::new(),
+                dialogs: Vec::new(),
                 watcher,
             },
         );
@@ -458,6 +518,11 @@ impl BrowserPool {
         }
     }
 
+    /// Dialogs dismissed on the tab since the last call that reported them.
+    pub fn take_dialogs(&self, tab: &str) -> Vec<DialogInfo> {
+        self.state.inner.lock().unwrap().tabs.get_mut(tab).map(|t| std::mem::take(&mut t.dialogs)).unwrap_or_default()
+    }
+
     /// The profile a tab belongs to, if Valet knows the tab.
     pub fn tab_profile(&self, tab: &str) -> Option<String> {
         let inner = self.state.inner.lock().unwrap();
@@ -494,6 +559,7 @@ impl BrowserPool {
             profile: h.profile.clone(),
             url: Self::eval_str(h, "location.href").await?,
             title: Self::eval_str(h, "document.title").await?,
+            dialogs: Vec::new(),
         })
     }
 
@@ -519,7 +585,9 @@ impl BrowserPool {
             if url != "about:blank" {
                 self.go(&id, &h, url).await?;
             }
-            self.info(&id, &h).await
+            let mut info = self.info(&id, &h).await?;
+            info.dialogs = self.take_dialogs(&id);
+            Ok(info)
         }
         .await;
         match r {
@@ -624,6 +692,8 @@ impl BrowserPool {
                 snap.text.push_str(&format!("# Page still loading after {}s.\n", self.settle_max.as_secs()));
                 self.set_last_text(tab, &snap.text);
             }
+            // Reported to the caller only; `last_text` (the diff base) stays without them.
+            snap.text = with_dialogs(&snap.text, &self.take_dialogs(tab));
             Ok(snap)
         }
         .await;
@@ -633,7 +703,16 @@ impl BrowserPool {
         }
     }
 
+    /// The tab's snapshot, with a `# Dialog dismissed:` line after the
+    /// header for each dialog answered since the last report.
     pub async fn snapshot(&self, tab: &str) -> Result<Snapshot> {
+        let mut snap = self.snapshot_raw(tab).await?;
+        snap.text = with_dialogs(&snap.text, &self.take_dialogs(tab));
+        Ok(snap)
+    }
+
+    /// The tab's snapshot without reporting dialogs (`act` reports them itself).
+    pub(crate) async fn snapshot_raw(&self, tab: &str) -> Result<Snapshot> {
         let h = self.tab_handle(tab).await?;
         match self.take_snapshot(tab, &h).await {
             Ok(s) => Ok(s),
@@ -672,6 +751,9 @@ impl BrowserPool {
     /// All open tabs, registering pages Valet didn't open (popups) and
     /// forgetting pages that have gone.
     pub async fn tabs(&self) -> Result<Vec<TabInfo>> {
+        // targetId -> (url, title) as the browser reports them: the fallback
+        // for a tab too busy to answer an evaluate.
+        let mut reported: HashMap<String, (String, String)> = HashMap::new();
         let entries: Vec<(String, Arc<Entry>)> =
             self.browsers.lock().unwrap().iter().map(|(p, e)| (p.clone(), e.clone())).collect();
         for (profile, entry) in entries {
@@ -701,6 +783,9 @@ impl BrowserPool {
                     (s("targetId"), s("url"), s("title"))
                 })
                 .collect();
+            for (t, u, ti) in &pages {
+                reported.insert(t.clone(), (u.clone(), ti.clone()));
+            }
             let known: HashSet<String> = {
                 let mut inner = self.state.inner.lock().unwrap();
                 let gone: Vec<String> = inner
@@ -728,10 +813,16 @@ impl BrowserPool {
         ids.sort_by_key(|id| tab_num(id));
         let mut out: Vec<TabInfo> = Vec::new();
         for id in ids {
-            if let Ok(h) = self.tab_handle(&id).await
-                && let Ok(i) = self.info(&id, &h).await
-            {
-                out.push(i);
+            let Ok(h) = self.tab_handle(&id).await else { continue };
+            // One stuck tab (busy script, a dialog not yet answered) must
+            // not stall the listing.
+            match tokio::time::timeout(TAB_INFO_WAIT, self.info(&id, &h)).await {
+                Ok(Ok(i)) => out.push(i),
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    let (url, title) = reported.get(&h.target).cloned().unwrap_or_default();
+                    out.push(TabInfo { tab: id, profile: h.profile.clone(), url, title, dialogs: Vec::new() });
+                }
             }
         }
         Ok(out)
