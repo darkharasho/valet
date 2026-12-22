@@ -35,6 +35,9 @@ const REASON_MAX: usize = 120;
 /// A main heading containing one of these (case-insensitive) is an error.
 const ERROR_WORDS: [&str; 10] =
     ["couldn't", "can't", "wrong", "incorrect", "try again", "too many", "unusual", "verify", "blocked", "denied"];
+/// Error words that mean the page rejected what was submitted: only these
+/// (or the same field asked for again) put an item on cooldown.
+const REJECT_WORDS: [&str; 4] = ["wrong", "incorrect", "try again", "too many"];
 /// A main heading containing one of these (case-insensitive) is a
 /// challenge or a prompt still in progress, not a signed-in page.
 const PENDING_WORDS: [&str; 12] = [
@@ -164,6 +167,10 @@ fn heading_has(heading: &str, words: &[&str]) -> bool {
 
 fn is_error_heading(heading: &str) -> bool {
     heading_has(heading, &ERROR_WORDS)
+}
+
+fn is_rejection_heading(heading: &str) -> bool {
+    heading_has(heading, &REJECT_WORDS)
 }
 
 /// The page is waiting on something only the owner can do.
@@ -745,9 +752,15 @@ impl Login {
                 let started = Instant::now();
                 let mut g = f;
                 loop {
-                    if g.empties > 0 || is_error_heading(&g.heading) {
+                    if g.empties > 0 || is_rejection_heading(&g.heading) {
                         let asked = g.fillable().last().map(|(k, _)| *k).unwrap_or(Kind::Password);
                         reject(out, format!("sign-in rejected the {}", rejected_word(asked)), secret_sent);
+                        return Ok(());
+                    }
+                    if is_error_heading(&g.heading) {
+                        // "Verify it's you", "couldn't sign you in": not a
+                        // rejection of the secret; no cooldown.
+                        human(out, reason_from(&g.heading, held, "the sign-in page needs attention"));
                         return Ok(());
                     }
                     if started.elapsed() >= RESPOND_MAX {
@@ -794,8 +807,9 @@ impl Login {
                     return Ok(());
                 }
                 let reason = reason_from(&f.heading, held, "the page after signing in needs attention");
-                if error {
-                    // An error page right after a password or code: rejected.
+                if is_rejection_heading(&f.heading) {
+                    // "Wrong password", "too many attempts" right after a
+                    // password or code: rejected.
                     reject(out, reason, secret_sent);
                 } else {
                     human(out, reason);
@@ -979,6 +993,16 @@ mod tests {
         assert!(is_error_heading("Verify it's you"));
         assert!(!is_error_heading("Welcome"));
         assert!(!is_error_heading("Check your phone"));
+    }
+
+    #[test]
+    fn rejection_headings() {
+        assert!(is_rejection_heading("Wrong password. Try again"));
+        assert!(is_rejection_heading("Too many attempts"));
+        assert!(is_rejection_heading("Incorrect code"));
+        assert!(!is_rejection_heading("Verify it\u{2019}s you"));
+        assert!(!is_rejection_heading("Couldn't sign you in"));
+        assert!(!is_rejection_heading("Unusual activity"));
     }
 
     #[test]
