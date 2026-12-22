@@ -1,3 +1,5 @@
+mod cli;
+
 use valet::{auth, chrome, daemon, paths, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -7,6 +9,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    /// Print the raw daemon result as JSON.
+    #[arg(long, global = true)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -22,6 +27,8 @@ enum Cmd {
         #[arg(long, value_enum, env = "VALET_DISPLAY", default_value = "private")]
         display: Mode,
     },
+    #[command(flatten)]
+    Remote(cli::Remote),
     /// Manage client tokens.
     Client {
         #[command(subcommand)]
@@ -64,7 +71,9 @@ enum Mode {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    match Cli::parse().cmd {
+    let Cli { cmd, json } = Cli::parse();
+    match cmd {
+        Cmd::Remote(r) => std::process::exit(cli::run(r, json).await),
         Cmd::Serve { display } => {
             let display = match display {
                 Mode::Private => chrome::Display::Private,
