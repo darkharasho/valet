@@ -50,9 +50,14 @@ struct Walk<'a> {
     control_names: HashSet<String>,
     lines: Vec<(String, Option<(String, i64)>)>,
     next_ref: usize,
+    /// Current recursion depth of `visit`.
+    nest: usize,
 }
 
 const MAX_OPTIONS: usize = 25;
+/// Deepest nesting walked; a hostile page could otherwise nest deep enough
+/// to overflow the stack.
+pub const MAX_DEPTH: usize = 200;
 const MAX_GENERIC_TEXT: usize = 80;
 
 impl<'a> Walk<'a> {
@@ -69,37 +74,56 @@ impl<'a> Walk<'a> {
 
     /// Concatenated StaticText under a node, trimmed.
     fn text_content(&self, id: &str) -> String {
-        fn go(w: &Walk, id: &str, out: &mut String) {
+        fn go(w: &Walk, id: &str, out: &mut String, level: usize) {
+            if level >= MAX_DEPTH {
+                return;
+            }
             let Some(&n) = w.by_id.get(id) else { return };
             match str_of(n, "role").unwrap_or("") {
                 "StaticText" => out.push_str(str_of(n, "name").unwrap_or("")),
                 "InlineTextBox" => {}
                 _ => {
                     for c in w.children(n) {
-                        go(w, &c, out);
+                        go(w, &c, out, level + 1);
                     }
                 }
             }
         }
         let mut s = String::new();
-        go(self, id, &mut s);
+        go(self, id, &mut s, 0);
         s.trim().to_string()
     }
 
-    fn options(&self, id: &str, out: &mut Vec<String>) {
+    fn options(&self, id: &str, out: &mut Vec<String>, level: usize) {
+        if level >= MAX_DEPTH {
+            return;
+        }
         let Some(&n) = self.by_id.get(id) else { return };
         if str_of(n, "role") == Some("option") {
             out.push(str_of(n, "name").unwrap_or("").to_string());
             return;
         }
         for c in self.children(n) {
-            self.options(&c, out);
+            self.options(&c, out, level + 1);
         }
     }
 
     /// `parent_text`: name (or text content) of the nearest emitted ancestor;
     /// text that merely repeats it is dropped.
     fn visit(&mut self, id: &str, depth: usize, parent_text: &str) {
+        if self.nest >= MAX_DEPTH {
+            let line = format!("{}… nesting truncated", "  ".repeat(depth));
+            if self.lines.last().map(|(l, _)| l) != Some(&line) {
+                self.lines.push((line, None));
+            }
+            return;
+        }
+        self.nest += 1;
+        self.visit_node(id, depth, parent_text);
+        self.nest -= 1;
+    }
+
+    fn visit_node(&mut self, id: &str, depth: usize, parent_text: &str) {
         let Some(&node) = self.by_id.get(id) else {
             return;
         };
@@ -191,7 +215,7 @@ impl<'a> Walk<'a> {
         if role == "combobox" {
             let mut opts = vec![];
             for c in &children {
-                self.options(c, &mut opts);
+                self.options(c, &mut opts, 0);
             }
             if !opts.is_empty() {
                 let extra = opts.len().saturating_sub(MAX_OPTIONS);
@@ -272,6 +296,7 @@ pub fn from_ax_tree(nodes: &[Value], origin: &str, max_lines: usize) -> Snapshot
         control_names,
         lines: vec![],
         next_ref: 0,
+        nest: 0,
     };
     for n in nodes {
         if let Some(id) = n["nodeId"].as_str()
@@ -507,5 +532,42 @@ mod tests {
     fn diff_shows_changes() {
         assert_eq!(diff("a\nb\n", "a\nc\n"), "- b\n+ c\n");
         assert_eq!(diff("a", "a"), "(no change)");
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A chain `depth` nodes deep, alternating emitted groups and ignored
+    /// wrappers, with text at the bottom.
+    fn chain(depth: usize) -> Vec<Value> {
+        let mut v = vec![json!({"nodeId": "0", "ignored": false, "role": {"value": "RootWebArea"},
+                                "name": {"value": "t"}, "childIds": ["1"]})];
+        for i in 1..=depth {
+            let kids = if i == depth { json!([format!("{}", depth + 1)]) } else { json!([format!("{}", i + 1)]) };
+            v.push(json!({"nodeId": format!("{i}"), "ignored": i % 2 == 0, "role": {"value": "group"},
+                          "name": {"value": "g"}, "childIds": kids}));
+        }
+        v.push(json!({"nodeId": format!("{}", depth + 1), "ignored": false, "role": {"value": "StaticText"},
+                      "name": {"value": "bottom"}, "childIds": []}));
+        v
+    }
+
+    #[test]
+    fn deep_nesting_is_capped() {
+        // Run on a small stack so unbounded recursion fails even if the
+        // test thread's stack is large.
+        let s = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| from_ax_tree(&chain(10_000), "o", 100_000))
+            .unwrap()
+            .join()
+            .expect("snapshot of a deep page must not overflow the stack");
+        assert!(s.text.contains("… nesting truncated"), "{}", &s.text[s.text.len().saturating_sub(300)..]);
+        assert!(!s.text.contains("bottom"));
+        let max_indent = s.text.lines().map(|l| l.len() - l.trim_start().len()).max().unwrap();
+        assert!(max_indent <= 2 * MAX_DEPTH, "{max_indent}");
     }
 }
