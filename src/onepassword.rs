@@ -19,8 +19,22 @@ pub struct OpItem {
 /// Normalized host (the URL parser lowercases and punycodes it), without a
 /// trailing dot. `None` when there is no usable host.
 fn host_of(u: &Url) -> Option<String> {
-    let h = u.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let h = u.host_str()?;
+    let h = h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase();
     if h.is_empty() { None } else { Some(h) }
+}
+
+/// Host of an item website. 1Password often stores them without a scheme
+/// (`google.com`, `accounts.google.com:443`), so assume https when there is
+/// no `://`. Never used for page URLs.
+fn item_host(href: &str) -> Option<String> {
+    let href = href.trim();
+    let u = if href.contains("://") {
+        Url::parse(href).ok()?
+    } else {
+        Url::parse(&format!("https://{href}")).ok()?
+    };
+    host_of(&u)
 }
 
 fn is_loopback_host(h: &str) -> bool {
@@ -39,7 +53,7 @@ pub fn page_matches(page_url: &str, item_urls: &[String], loopback_http: bool) -
         _ => return false,
     }
     item_urls.iter().any(|iu| {
-        Url::parse(iu).ok().and_then(|u| host_of(&u)).is_some_and(|h| h == page_host)
+        item_host(iu).is_some_and(|h| h == page_host)
     })
 }
 
@@ -101,7 +115,7 @@ impl Cooldowns {
 /// Warn when every website on the item is a bare two-label domain.
 pub fn bare_parent_warning(item: &OpItem) -> Option<String> {
     let hosts: Vec<String> =
-        item.urls.iter().filter_map(|u| Url::parse(u).ok().and_then(|u| host_of(&u))).collect();
+        item.urls.iter().filter_map(|u| item_host(u)).collect();
     let first = hosts.first()?;
     if hosts.iter().all(|h| h.split('.').count() == 2) {
         Some(format!(
@@ -127,6 +141,20 @@ mod tests {
             assert!(!page_matches(bad, &u, false), "{bad}");
         }
         assert!(!page_matches("https://accounts.google.com/", &["garbage".to_string()], false));
+    }
+    #[test] fn schemeless_item_urls() {
+        let g = "https://accounts.google.com/";
+        assert!(page_matches(g, &["accounts.google.com".to_string()], false));
+        assert!(page_matches(g, &["accounts.google.com:443".to_string()], false));
+        assert!(page_matches(g, &["https://ACCOUNTS.Google.com.".to_string()], false));
+        assert!(!page_matches(g, &["google.com".to_string()], false));
+        let u = vec!["accounts.google.com".to_string()];
+        assert!(!page_matches("accounts.google.com", &u, false));
+        assert!(!page_matches("accounts.google.com:443", &u, false));
+        let u = vec!["https://accounts.google.com".to_string()];
+        for bad in ["data:text/html,x", "javascript:alert(1)", "blob:https://accounts.google.com/x"] {
+            assert!(!page_matches(bad, &u, false), "{bad}");
+        }
     }
     #[test] fn mixed_scheme_item() {
         let u = vec!["http://example.com".to_string(), "https://example.com/login".to_string()];
@@ -174,5 +202,7 @@ mod tests {
             "G: only lists google.com; add the sign-in host (e.g. accounts.google.com)");
         assert!(bare_parent_warning(&mk(&["https://google.com", "https://accounts.google.com"])).is_none());
         assert!(bare_parent_warning(&mk(&[])).is_none());
+        assert!(bare_parent_warning(&mk(&["google.com"])).is_some());
+        assert!(bare_parent_warning(&mk(&["accounts.google.com:443"])).is_none());
     }
 }
