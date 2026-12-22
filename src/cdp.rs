@@ -6,18 +6,28 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+/// A protocol event (a message without an id).
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub method: String,
+    pub session: Option<String>,
+    pub params: Value,
+}
 
 pub struct Cdp {
     tx: mpsc::UnboundedSender<String>,
     pending: Pending,
     next_id: AtomicU64,
+    events: broadcast::Sender<Event>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Cdp {
@@ -40,12 +50,26 @@ impl Cdp {
         });
 
         let reader_pending = pending.clone();
+        let (events, _) = broadcast::channel::<Event>(1024);
+        let reader_events = events.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader_closed = closed.clone();
         tokio::spawn(async move {
             while let Some(Ok(msg)) = stream.next().await {
                 let Message::Text(text) = msg else { continue };
                 let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                // Events have no id; the spike only needs responses.
-                let Some(id) = v.get("id").and_then(Value::as_u64) else { continue };
+                // Events have no id.
+                let Some(id) = v.get("id").and_then(Value::as_u64) else {
+                    if let Some(method) = v.get("method").and_then(Value::as_str) {
+                        // No receivers is fine; lagging receivers skip.
+                        let _ = reader_events.send(Event {
+                            method: method.to_owned(),
+                            session: v.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+                            params: v.get("params").cloned().unwrap_or(Value::Null),
+                        });
+                    }
+                    continue;
+                };
                 if let Some(waiter) = reader_pending.lock().await.remove(&id) {
                     let res = match v.get("error") {
                         Some(e) => Err(anyhow!("CDP error: {e}")),
@@ -55,12 +79,23 @@ impl Cdp {
                 }
             }
             // Socket closed: fail everyone still waiting.
+            reader_closed.store(true, Ordering::SeqCst);
             for (_, w) in reader_pending.lock().await.drain() {
                 let _ = w.send(Err(anyhow!("DevTools connection closed")));
             }
         });
 
-        Ok(Self { tx, pending, next_id: AtomicU64::new(1) })
+        Ok(Self { tx, pending, next_id: AtomicU64::new(1), events, closed })
+    }
+
+    /// Subscribe to protocol events from now on.
+    pub fn events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    /// True once the websocket reader has ended.
+    pub fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Send a command, optionally on a page session, and wait for its result.
