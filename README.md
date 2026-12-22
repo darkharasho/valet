@@ -2,7 +2,7 @@
 
 A headless browser daemon built for AI agents. Valet gives any agent a logged-in Chromium session on demand, fills logins from 1Password without the agent ever seeing a secret, and only brings in a human when a site truly needs one.
 
-> Status: design stage. Nothing works yet.
+> Status: milestone 1 (Google sign-in spike) passed. The daemon itself isn't built yet.
 
 ## Why
 
@@ -59,6 +59,8 @@ Valet fills credentials itself. No password or one-time code ever reaches the ag
 
 When a page needs a person (2FA push, CAPTCHA, approving a risky action), Valet sends a notification. Clicking it shows that tab in a visible window. Once the page moves on, the window closes and the agent resumes.
 
+Handoff windows load the 1Password extension, linked to the desktop app, so your passkeys and autofill work when you step in. Agents never use the extension.
+
 ## Agent tools
 
 | Tool | What it does |
@@ -86,7 +88,7 @@ After an agent finishes a task by driving pages, Valet can turn the network call
 
 ## Milestones
 
-1. **Spike: Google sign-in.** Headful Chromium on a private display, signed in once by hand, reused after a restart.
+1. **Spike: Google sign-in.** Done: Google accepted a sign-in in CDP-enabled Chromium, and the restarted profile stayed signed in on both a private display and headless. Try it with `valet spike signin` then `valet spike check`.
 2. **Core daemon.** Profiles, `open` / `snapshot` / `act` / `navigate`, MCP server and CLI, audit log.
 3. **1Password service account.** Agent vault, domain-bound fill, one-time codes, `login()`.
 4. **Handoff.** Notifications, visible window on demand, confirmations.
