@@ -3,9 +3,9 @@
 //! Matching is security-critical: it decides where a credential may be typed.
 //! Exact host only, `https` only; anything unparsable fails closed.
 
+use crate::config::OpConfig;
 use anyhow::{Result, bail};
 use serde::Deserialize;
-use crate::config::OpConfig;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -48,20 +48,31 @@ fn is_loopback_host(h: &str) -> bool {
 /// `item_urls`: https page whose host equals an item URL's host. The only
 /// exception is `loopback_http` for `http://127.0.0.1` / `http://localhost`.
 pub fn page_matches(page_url: &str, item_urls: &[String], loopback_http: bool) -> bool {
-    let Ok(page) = Url::parse(page_url) else { return false };
-    let Some(page_host) = host_of(&page) else { return false };
+    let Ok(page) = Url::parse(page_url) else {
+        return false;
+    };
+    let Some(page_host) = host_of(&page) else {
+        return false;
+    };
     match page.scheme() {
         "https" => {}
         "http" if loopback_http && is_loopback_host(&page_host) => {}
         _ => return false,
     }
-    item_urls.iter().any(|iu| {
-        item_host(iu).is_some_and(|h| h == page_host)
-    })
+    item_urls
+        .iter()
+        .any(|iu| item_host(iu).is_some_and(|h| h == page_host))
 }
 
-pub fn matching_items<'a>(items: &'a [OpItem], page_url: &str, loopback_http: bool) -> Vec<&'a OpItem> {
-    items.iter().filter(|i| page_matches(page_url, &i.urls, loopback_http)).collect()
+pub fn matching_items<'a>(
+    items: &'a [OpItem],
+    page_url: &str,
+    loopback_http: bool,
+) -> Vec<&'a OpItem> {
+    items
+        .iter()
+        .filter(|i| page_matches(page_url, &i.urls, loopback_http))
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -101,14 +112,21 @@ pub struct Cooldowns {
 
 impl Cooldowns {
     pub fn new(dur: Duration) -> Self {
-        Self { dur, rejected: HashMap::new() }
+        Self {
+            dur,
+            rejected: HashMap::new(),
+        }
     }
     pub fn reject(&mut self, title: &str) {
-        self.rejected.insert(title.to_string(), (Instant::now(), SystemTime::now()));
+        self.rejected
+            .insert(title.to_string(), (Instant::now(), SystemTime::now()));
     }
     /// When the item was rejected, if still within the cooldown.
     pub fn blocked(&self, title: &str) -> Option<SystemTime> {
-        self.rejected.get(title).filter(|(i, _)| i.elapsed() < self.dur).map(|(_, t)| *t)
+        self.rejected
+            .get(title)
+            .filter(|(i, _)| i.elapsed() < self.dur)
+            .map(|(_, t)| *t)
     }
     pub fn reset(&mut self, title: &str) -> bool {
         self.rejected.remove(title).is_some()
@@ -117,8 +135,7 @@ impl Cooldowns {
 
 /// Warn when every website on the item is a bare two-label domain.
 pub fn bare_parent_warning(item: &OpItem) -> Option<String> {
-    let hosts: Vec<String> =
-        item.urls.iter().filter_map(|u| item_host(u)).collect();
+    let hosts: Vec<String> = item.urls.iter().filter_map(|u| item_host(u)).collect();
     let first = hosts.first()?;
     if hosts.iter().all(|h| h.split('.').count() == 2) {
         Some(format!(
@@ -185,27 +202,27 @@ struct Out {
     stderr: String,
 }
 
-/// Replace `ops_…` tokens and the literal cached token with `***`; cap length.
+/// Replace the literal cached token first (it may contain `+/=`), then any
+/// `ops_…` token-looking run, with `***`; cap length.
 fn scrub(s: &str, token: Option<&str>) -> String {
+    let mut text = s.to_string();
+    if let Some(t) = token.filter(|t| !t.is_empty()) {
+        text = text.replace(t, "***");
+    }
     let mut out = String::new();
-    let mut rest = s;
+    let mut rest = text.as_str();
     while let Some(i) = rest.find("ops_") {
         out.push_str(&rest[..i]);
         let tail = &rest[i + 4..];
         let n = tail
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '/' | '='))
+            })
             .unwrap_or(tail.len());
-        if n == 0 {
-            out.push_str("ops_");
-        } else {
-            out.push_str("***");
-        }
+        out.push_str(if n == 0 { "ops_" } else { "***" });
         rest = &tail[n..];
     }
     out.push_str(rest);
-    if let Some(t) = token.filter(|t| !t.is_empty()) {
-        out = out.replace(t, "***");
-    }
     out.trim().chars().take(300).collect()
 }
 
@@ -215,7 +232,9 @@ fn unavailable(msg: &str) -> anyhow::Error {
 
 impl Op {
     pub fn new(cfg: OpConfig) -> Self {
-        let bin = std::env::var_os("VALET_OP").map(PathBuf::from).unwrap_or_else(|| "op".into());
+        let bin = std::env::var_os("VALET_OP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "op".into());
         Self::new_with_binary(cfg, bin)
     }
 
@@ -256,6 +275,16 @@ impl Op {
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
+        for k in ["VALET_TOKEN", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN"] {
+            cmd.env_remove(k);
+        }
+        if token.is_none() {
+            for (k, _) in std::env::vars_os() {
+                if k.to_string_lossy().starts_with("OP_SESSION_") {
+                    cmd.env_remove(k);
+                }
+            }
+        }
         match token {
             Some(t) => {
                 cmd.env(TOKEN_ENV, t.expose());
@@ -284,7 +313,11 @@ impl Op {
         let mut g = self.token.lock().await;
         if g.is_none() {
             let out = self
-                .run(&["read", "--no-newline", &self.cfg.token_ref], None, self.read_timeout)
+                .run(
+                    &["read", "--no-newline", &self.cfg.token_ref],
+                    None,
+                    self.read_timeout,
+                )
                 .await?;
             if !out.ok {
                 return Err(unavailable(&scrub(&out.stderr, None)));
@@ -306,7 +339,11 @@ impl Op {
         if !out.ok {
             // Caller decides whether a failure is meaningful; scrub stderr now.
             let stderr = scrub(&out.stderr, tok.map(|t| t.expose()));
-            return Ok(Out { ok: false, stdout: String::new(), stderr });
+            return Ok(Out {
+                ok: false,
+                stdout: String::new(),
+                stderr,
+            });
         }
         Ok(out)
     }
@@ -319,19 +356,35 @@ impl Op {
             return Ok(v.clone());
         }
         let out = self
-            .item_cmd(&["item", "list", "--vault", &self.cfg.vault, "--format", "json"])
+            .item_cmd(&[
+                "item",
+                "list",
+                "--vault",
+                &self.cfg.vault,
+                "--format",
+                "json",
+            ])
             .await?;
         if !out.ok {
             return Err(unavailable(&out.stderr));
         }
-        let v = parse_item_list(&out.stdout)?;
+        let v = parse_item_list(&out.stdout).map_err(|e| unavailable(&e.to_string()))?;
         *c = Some((Instant::now(), v.clone()));
         Ok(v)
     }
 
     pub async fn credentials(&self, id: &str) -> Result<Credentials> {
         let out = self
-            .item_cmd(&["item", "get", id, "--vault", &self.cfg.vault, "--reveal", "--format", "json"])
+            .item_cmd(&[
+                "item",
+                "get",
+                id,
+                "--vault",
+                &self.cfg.vault,
+                "--reveal",
+                "--format",
+                "json",
+            ])
             .await?;
         if !out.ok {
             return Err(unavailable(&out.stderr));
@@ -349,9 +402,14 @@ impl Op {
         // Fixed message: serde errors can quote input, which holds secrets.
         let item: Item = serde_json::from_str(&out.stdout)
             .map_err(|_| unavailable("unexpected `op item get` output"))?;
-        let mut c = Credentials { username: None, password: None };
+        let mut c = Credentials {
+            username: None,
+            password: None,
+        };
         for f in item.fields {
-            let (Some(p), Some(v)) = (f.purpose, f.value) else { continue };
+            let (Some(p), Some(v)) = (f.purpose, f.value) else {
+                continue;
+            };
             let slot = match p.as_str() {
                 "USERNAME" => &mut c.username,
                 "PASSWORD" => &mut c.password,
@@ -371,7 +429,11 @@ impl Op {
             .await?;
         if out.ok {
             let code = out.stdout.trim().to_string();
-            return Ok(if code.is_empty() { None } else { Some(Secret(code)) });
+            return Ok(if code.is_empty() {
+                None
+            } else {
+                Some(Secret(code))
+            });
         }
         let low = out.stderr.to_ascii_lowercase();
         if low.contains("otp") || low.contains("one-time") {
@@ -387,50 +449,96 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    #[test] fn exact_host_only() {
+    #[test]
+    fn exact_host_only() {
         let u = vec!["https://accounts.google.com".to_string()];
-        assert!(page_matches("https://accounts.google.com/v3/signin?x=1", &u, false));
+        assert!(page_matches(
+            "https://accounts.google.com/v3/signin?x=1",
+            &u,
+            false
+        ));
         assert!(page_matches("https://ACCOUNTS.google.com.:443/", &u, false));
-        for bad in ["https://google.com/", "https://sites.google.com/", "https://accounts.google.com.evil.com/",
-                    "http://accounts.google.com/", "https://evilaccounts.google.com/", "file:///x", "about:blank",
-                    "https://\u{430}ccounts.google.com/", "", "not a url", "https://accounts.google.com@evil.com/"] {
+        for bad in [
+            "https://google.com/",
+            "https://sites.google.com/",
+            "https://accounts.google.com.evil.com/",
+            "http://accounts.google.com/",
+            "https://evilaccounts.google.com/",
+            "file:///x",
+            "about:blank",
+            "https://\u{430}ccounts.google.com/",
+            "",
+            "not a url",
+            "https://accounts.google.com@evil.com/",
+        ] {
             assert!(!page_matches(bad, &u, false), "{bad}");
         }
-        assert!(!page_matches("https://accounts.google.com/", &["garbage".to_string()], false));
+        assert!(!page_matches(
+            "https://accounts.google.com/",
+            &["garbage".to_string()],
+            false
+        ));
     }
-    #[test] fn schemeless_item_urls() {
+    #[test]
+    fn schemeless_item_urls() {
         let g = "https://accounts.google.com/";
         assert!(page_matches(g, &["accounts.google.com".to_string()], false));
-        assert!(page_matches(g, &["accounts.google.com:443".to_string()], false));
-        assert!(page_matches(g, &["https://ACCOUNTS.Google.com.".to_string()], false));
+        assert!(page_matches(
+            g,
+            &["accounts.google.com:443".to_string()],
+            false
+        ));
+        assert!(page_matches(
+            g,
+            &["https://ACCOUNTS.Google.com.".to_string()],
+            false
+        ));
         assert!(!page_matches(g, &["google.com".to_string()], false));
         let u = vec!["accounts.google.com".to_string()];
         assert!(!page_matches("accounts.google.com", &u, false));
         assert!(!page_matches("accounts.google.com:443", &u, false));
         let u = vec!["https://accounts.google.com".to_string()];
-        for bad in ["data:text/html,x", "javascript:alert(1)", "blob:https://accounts.google.com/x"] {
+        for bad in [
+            "data:text/html,x",
+            "javascript:alert(1)",
+            "blob:https://accounts.google.com/x",
+        ] {
             assert!(!page_matches(bad, &u, false), "{bad}");
         }
     }
-    #[test] fn mixed_scheme_item() {
-        let u = vec!["http://example.com".to_string(), "https://example.com/login".to_string()];
+    #[test]
+    fn mixed_scheme_item() {
+        let u = vec![
+            "http://example.com".to_string(),
+            "https://example.com/login".to_string(),
+        ];
         assert!(page_matches("https://example.com/", &u, false));
         assert!(!page_matches("http://example.com/", &u, false));
     }
-    #[test] fn loopback_http_only_when_enabled() {
+    #[test]
+    fn loopback_http_only_when_enabled() {
         let u = vec!["http://127.0.0.1:8080".to_string()];
         assert!(!page_matches("http://127.0.0.1:9/a", &u, false));
         assert!(page_matches("http://127.0.0.1:9/a", &u, true));
-        assert!(!page_matches("http://10.0.0.1/a", &["http://10.0.0.1".into()], true));
+        assert!(!page_matches(
+            "http://10.0.0.1/a",
+            &["http://10.0.0.1".into()],
+            true
+        ));
         assert!(!page_matches("http://localhost/a", &u, true));
-        assert!(page_matches("http://localhost/a", &["http://localhost".into()], true));
+        assert!(page_matches(
+            "http://localhost/a",
+            &["http://localhost".into()],
+            true
+        ));
     }
     const LIST: &str = r#"[
       {"id":"1","title":"Google dev","urls":[{"href":"https://accounts.google.com","primary":true}]},
       {"id":"2","title":"GitHub","urls":[{"href":"https://github.com/login"},{"label":"x"}]},
       {"id":"3","title":"Note-ish","category":"LOGIN"}
     ]"#;
-    #[test] fn parses_item_list_and_matches() {
+    #[test]
+    fn parses_item_list_and_matches() {
         let items = parse_item_list(LIST).unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[1].urls, vec!["https://github.com/login"]);
@@ -440,7 +548,8 @@ mod tests {
         assert_eq!(m[0].title, "Google dev");
         assert!(parse_item_list("{}").is_err());
     }
-    #[test] fn cooldown_expires_and_resets() {
+    #[test]
+    fn cooldown_expires_and_resets() {
         let mut c = Cooldowns::new(Duration::from_millis(50));
         c.reject("a");
         assert!(c.blocked("a").is_some());
@@ -452,11 +561,21 @@ mod tests {
         assert!(c.blocked("a").is_none());
         assert!(!c.reset("a"));
     }
-    #[test] fn bare_parent_warned() {
-        let mk = |u: &[&str]| OpItem { id: "1".into(), title: "G".into(), urls: u.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(bare_parent_warning(&mk(&["https://google.com"])).unwrap(),
-            "G: only lists google.com; add the sign-in host (e.g. accounts.google.com)");
-        assert!(bare_parent_warning(&mk(&["https://google.com", "https://accounts.google.com"])).is_none());
+    #[test]
+    fn bare_parent_warned() {
+        let mk = |u: &[&str]| OpItem {
+            id: "1".into(),
+            title: "G".into(),
+            urls: u.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(
+            bare_parent_warning(&mk(&["https://google.com"])).unwrap(),
+            "G: only lists google.com; add the sign-in host (e.g. accounts.google.com)"
+        );
+        assert!(
+            bare_parent_warning(&mk(&["https://google.com", "https://accounts.google.com"]))
+                .is_none()
+        );
         assert!(bare_parent_warning(&mk(&[])).is_none());
         assert!(bare_parent_warning(&mk(&["google.com"])).is_some());
         assert!(bare_parent_warning(&mk(&["accounts.google.com:443"])).is_none());

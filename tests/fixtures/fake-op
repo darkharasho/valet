@@ -7,13 +7,15 @@ if [ -n "$FAKE_OP_LOG" ]; then
 fi
 case "$1" in
   read)
-    [ -f "$d/read_sleep" ] && sleep "$(cat "$d/read_sleep")"
+    [ -f "$d/read_sleep" ] && exec sleep "$(cat "$d/read_sleep")"
+    [ -f "$d/read_delay" ] && sleep "$(cat "$d/read_delay")"
     if [ -f "$d/read_err" ]; then cat "$d/read_err" >&2; exit 1; fi
     cat "$d/token"; exit 0 ;;
 esac
 if [ "$OP_SERVICE_ACCOUNT_TOKEN" != "$(cat "$d/token")" ]; then
   echo "invalid service account token" >&2; exit 1
 fi
+if [ -f "$d/item_err" ]; then cat "$d/item_err" >&2; exit 1; fi
 if [ "$1 $2" = "item list" ]; then cat "$d/items.json"; exit 0; fi
 if [ "$1 $2" = "item get" ]; then
   id="$3"
