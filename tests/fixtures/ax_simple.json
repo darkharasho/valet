@@ -1,0 +1,1151 @@
+[
+  {
+    "backendDOMNodeId": 2,
+    "childIds": [
+      "7"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 144
+    },
+    "frameId": "D1B711337BB48397FB60FBFA172A4CCE",
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "attribute": "aria-label",
+          "superseded": true,
+          "type": "attribute"
+        },
+        {
+          "nativeSource": "title",
+          "type": "relatedElement",
+          "value": {
+            "type": "computedString",
+            "value": "t"
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": "t"
+    },
+    "nodeId": "2",
+    "properties": [
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "url",
+        "value": {
+          "type": "string",
+          "value": "http://127.0.0.1:44165/"
+        }
+      }
+    ],
+    "role": {
+      "type": "internalRole",
+      "value": "RootWebArea"
+    }
+  },
+  {
+    "backendDOMNodeId": 7,
+    "childIds": [
+      "10"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 0
+    },
+    "ignored": true,
+    "ignoredReasons": [
+      {
+        "name": "uninteresting",
+        "value": {
+          "type": "boolean",
+          "value": true
+        }
+      }
+    ],
+    "nodeId": "7",
+    "parentId": "2",
+    "role": {
+      "type": "role",
+      "value": "none"
+    }
+  },
+  {
+    "backendDOMNodeId": 10,
+    "childIds": [
+      "11"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 0
+    },
+    "ignored": true,
+    "ignoredReasons": [
+      {
+        "name": "uninteresting",
+        "value": {
+          "type": "boolean",
+          "value": true
+        }
+      }
+    ],
+    "nodeId": "10",
+    "parentId": "7",
+    "role": {
+      "type": "role",
+      "value": "none"
+    }
+  },
+  {
+    "backendDOMNodeId": 11,
+    "childIds": [
+      "12",
+      "13",
+      "32",
+      "14",
+      "3",
+      "16",
+      "5",
+      "17",
+      "4"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 88
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": ""
+    },
+    "nodeId": "11",
+    "parentId": "10",
+    "properties": [],
+    "role": {
+      "type": "role",
+      "value": "generic"
+    }
+  },
+  {
+    "backendDOMNodeId": 12,
+    "childIds": [
+      "30"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 96
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Welcome"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Welcome"
+    },
+    "nodeId": "12",
+    "parentId": "11",
+    "properties": [
+      {
+        "name": "level",
+        "value": {
+          "type": "integer",
+          "value": 1
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "heading"
+    }
+  },
+  {
+    "backendDOMNodeId": 13,
+    "childIds": [
+      "31"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 110
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Docs"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Docs"
+    },
+    "nodeId": "13",
+    "parentId": "11",
+    "properties": [
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "url",
+        "value": {
+          "type": "string",
+          "value": "http://127.0.0.1:44165/docs"
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "link"
+    }
+  },
+  {
+    "backendDOMNodeId": 32,
+    "childIds": [
+      "-1000000004"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 158
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": " "
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": " "
+    },
+    "nodeId": "32",
+    "parentId": "11",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "StaticText"
+    }
+  },
+  {
+    "backendDOMNodeId": 14,
+    "childIds": [
+      "33"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 104
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "attribute": "title",
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": ""
+    },
+    "nodeId": "14",
+    "parentId": "11",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "LabelText"
+    }
+  },
+  {
+    "backendDOMNodeId": 3,
+    "childIds": [
+      "15"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 170
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "nativeSource": "labelfor",
+          "nativeSourceValue": {
+            "relatedNodes": [
+              {
+                "backendDOMNodeId": 14,
+                "text": "Search"
+              }
+            ],
+            "type": "nodeList"
+          },
+          "type": "relatedElement",
+          "value": {
+            "type": "computedString",
+            "value": "Search"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        },
+        {
+          "attribute": "placeholder",
+          "superseded": true,
+          "type": "placeholder"
+        },
+        {
+          "attribute": "aria-placeholder",
+          "superseded": true,
+          "type": "placeholder"
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Search"
+    },
+    "nodeId": "3",
+    "parentId": "11",
+    "properties": [
+      {
+        "name": "invalid",
+        "value": {
+          "type": "token",
+          "value": "false"
+        }
+      },
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "editable",
+        "value": {
+          "type": "token",
+          "value": "plaintext"
+        }
+      },
+      {
+        "name": "settable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "multiline",
+        "value": {
+          "type": "boolean",
+          "value": false
+        }
+      },
+      {
+        "name": "readonly",
+        "value": {
+          "type": "boolean",
+          "value": false
+        }
+      },
+      {
+        "name": "required",
+        "value": {
+          "type": "boolean",
+          "value": false
+        }
+      },
+      {
+        "name": "labelledby",
+        "value": {
+          "relatedNodes": [
+            {
+              "backendDOMNodeId": 14,
+              "text": "Search"
+            }
+          ],
+          "type": "nodeList"
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "textbox"
+    }
+  },
+  {
+    "backendDOMNodeId": 16,
+    "childIds": [
+      "34"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 0
+    },
+    "ignored": true,
+    "ignoredReasons": [
+      {
+        "name": "labelFor",
+        "value": {
+          "relatedNodes": [
+            {
+              "backendDOMNodeId": 5,
+              "idref": "r"
+            }
+          ],
+          "type": "idref"
+        }
+      }
+    ],
+    "nodeId": "16",
+    "parentId": "11",
+    "role": {
+      "type": "role",
+      "value": "none"
+    }
+  },
+  {
+    "backendDOMNodeId": 34,
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 0
+    },
+    "ignored": true,
+    "ignoredReasons": [
+      {
+        "name": "presentationalRole",
+        "value": {
+          "type": "boolean",
+          "value": true
+        }
+      }
+    ],
+    "nodeId": "34",
+    "parentId": "16",
+    "role": {
+      "type": "role",
+      "value": "none"
+    }
+  },
+  {
+    "backendDOMNodeId": 5,
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 14
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "nativeSource": "labelfor",
+          "nativeSourceValue": {
+            "relatedNodes": [
+              {
+                "backendDOMNodeId": 16,
+                "text": "Remember me"
+              }
+            ],
+            "type": "nodeList"
+          },
+          "type": "relatedElement",
+          "value": {
+            "type": "computedString",
+            "value": "Remember me"
+          }
+        },
+        {
+          "superseded": true,
+          "type": "contents"
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Remember me"
+    },
+    "nodeId": "5",
+    "parentId": "11",
+    "properties": [
+      {
+        "name": "invalid",
+        "value": {
+          "type": "token",
+          "value": "false"
+        }
+      },
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "checked",
+        "value": {
+          "type": "tristate",
+          "value": "false"
+        }
+      },
+      {
+        "name": "labelledby",
+        "value": {
+          "relatedNodes": [
+            {
+              "backendDOMNodeId": 16,
+              "text": "Remember me"
+            }
+          ],
+          "type": "nodeList"
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "checkbox"
+    }
+  },
+  {
+    "backendDOMNodeId": 17,
+    "childIds": [
+      "35"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 104
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "attribute": "title",
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": ""
+    },
+    "nodeId": "17",
+    "parentId": "11",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "LabelText"
+    }
+  },
+  {
+    "backendDOMNodeId": 4,
+    "childIds": [
+      "20"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 209
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "nativeSource": "labelfor",
+          "nativeSourceValue": {
+            "relatedNodes": [
+              {
+                "backendDOMNodeId": 17,
+                "text": "Country"
+              }
+            ],
+            "type": "nodeList"
+          },
+          "type": "relatedElement",
+          "value": {
+            "type": "computedString",
+            "value": "Country"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Country"
+    },
+    "nodeId": "4",
+    "parentId": "11",
+    "properties": [
+      {
+        "name": "invalid",
+        "value": {
+          "type": "token",
+          "value": "false"
+        }
+      },
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "hasPopup",
+        "value": {
+          "type": "token",
+          "value": "menu"
+        }
+      },
+      {
+        "name": "expanded",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": false
+        }
+      },
+      {
+        "name": "labelledby",
+        "value": {
+          "relatedNodes": [
+            {
+              "backendDOMNodeId": 17,
+              "text": "Country"
+            }
+          ],
+          "type": "nodeList"
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "combobox"
+    },
+    "value": {
+      "type": "string",
+      "value": "Canada"
+    }
+  },
+  {
+    "backendDOMNodeId": 30,
+    "childIds": [
+      "-1000000002"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 158
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Welcome"
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": "Welcome"
+    },
+    "nodeId": "30",
+    "parentId": "12",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "StaticText"
+    }
+  },
+  {
+    "backendDOMNodeId": 31,
+    "childIds": [
+      "-1000000003"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 158
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Docs"
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": "Docs"
+    },
+    "nodeId": "31",
+    "parentId": "13",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "StaticText"
+    }
+  },
+  {
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 101
+    },
+    "ignored": false,
+    "name": {
+      "type": "computedString",
+      "value": " "
+    },
+    "nodeId": "-1000000004",
+    "parentId": "32",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "InlineTextBox"
+    }
+  },
+  {
+    "backendDOMNodeId": 33,
+    "childIds": [
+      "-1000000005"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 158
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Search"
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": "Search"
+    },
+    "nodeId": "33",
+    "parentId": "14",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "StaticText"
+    }
+  },
+  {
+    "backendDOMNodeId": 15,
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 88
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": ""
+    },
+    "nodeId": "15",
+    "parentId": "3",
+    "properties": [
+      {
+        "name": "editable",
+        "value": {
+          "type": "token",
+          "value": "plaintext"
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "generic"
+    }
+  },
+  {
+    "backendDOMNodeId": 35,
+    "childIds": [
+      "-1000000007"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 158
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Country"
+          }
+        }
+      ],
+      "type": "computedString",
+      "value": "Country"
+    },
+    "nodeId": "35",
+    "parentId": "17",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "StaticText"
+    }
+  },
+  {
+    "backendDOMNodeId": 20,
+    "childIds": [
+      "24",
+      "27"
+    ],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 128
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "attribute": "title",
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": ""
+    },
+    "nodeId": "20",
+    "parentId": "4",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "MenuListPopup"
+    }
+  },
+  {
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 101
+    },
+    "ignored": false,
+    "name": {
+      "type": "computedString",
+      "value": "Welcome"
+    },
+    "nodeId": "-1000000002",
+    "parentId": "30",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "InlineTextBox"
+    }
+  },
+  {
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 101
+    },
+    "ignored": false,
+    "name": {
+      "type": "computedString",
+      "value": "Docs"
+    },
+    "nodeId": "-1000000003",
+    "parentId": "31",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "InlineTextBox"
+    }
+  },
+  {
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 101
+    },
+    "ignored": false,
+    "name": {
+      "type": "computedString",
+      "value": "Search"
+    },
+    "nodeId": "-1000000005",
+    "parentId": "33",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "InlineTextBox"
+    }
+  },
+  {
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 101
+    },
+    "ignored": false,
+    "name": {
+      "type": "computedString",
+      "value": "Country"
+    },
+    "nodeId": "-1000000007",
+    "parentId": "35",
+    "properties": [],
+    "role": {
+      "type": "internalRole",
+      "value": "InlineTextBox"
+    }
+  },
+  {
+    "backendDOMNodeId": 24,
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 127
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "USA"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "USA"
+    },
+    "nodeId": "24",
+    "parentId": "20",
+    "properties": [
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "selected",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": false
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "option"
+    }
+  },
+  {
+    "backendDOMNodeId": 27,
+    "childIds": [],
+    "chromeRole": {
+      "type": "internalRole",
+      "value": 127
+    },
+    "ignored": false,
+    "name": {
+      "sources": [
+        {
+          "attribute": "aria-labelledby",
+          "type": "relatedElement"
+        },
+        {
+          "attribute": "aria-label",
+          "type": "attribute"
+        },
+        {
+          "type": "contents",
+          "value": {
+            "type": "computedString",
+            "value": "Canada"
+          }
+        },
+        {
+          "attribute": "title",
+          "superseded": true,
+          "type": "attribute"
+        }
+      ],
+      "type": "computedString",
+      "value": "Canada"
+    },
+    "nodeId": "27",
+    "parentId": "20",
+    "properties": [
+      {
+        "name": "focusable",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      },
+      {
+        "name": "selected",
+        "value": {
+          "type": "booleanOrUndefined",
+          "value": true
+        }
+      }
+    ],
+    "role": {
+      "type": "role",
+      "value": "option"
+    }
+  }
+]
