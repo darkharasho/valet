@@ -117,10 +117,12 @@ pub fn parse_item_list(json: &str) -> Result<Vec<OpItem>> {
         .collect())
 }
 
-/// Rejected items stay blocked for `dur`.
+/// Rejected items stay blocked for `dur`. Keyed by item id (titles need
+/// not be unique); reset by title, which clears every item with it.
 pub struct Cooldowns {
     dur: Duration,
-    rejected: HashMap<String, (Instant, SystemTime)>,
+    /// id -> (title, when, when as wall-clock time)
+    rejected: HashMap<String, (String, Instant, SystemTime)>,
 }
 
 impl Cooldowns {
@@ -130,19 +132,24 @@ impl Cooldowns {
             rejected: HashMap::new(),
         }
     }
-    pub fn reject(&mut self, title: &str) {
-        self.rejected
-            .insert(title.to_string(), (Instant::now(), SystemTime::now()));
+    pub fn reject(&mut self, id: &str, title: &str) {
+        self.rejected.insert(
+            id.to_string(),
+            (title.to_string(), Instant::now(), SystemTime::now()),
+        );
     }
     /// When the item was rejected, if still within the cooldown.
-    pub fn blocked(&self, title: &str) -> Option<SystemTime> {
+    pub fn blocked(&self, id: &str) -> Option<SystemTime> {
         self.rejected
-            .get(title)
-            .filter(|(i, _)| i.elapsed() < self.dur)
-            .map(|(_, t)| *t)
+            .get(id)
+            .filter(|(_, i, _)| i.elapsed() < self.dur)
+            .map(|(_, _, t)| *t)
     }
+    /// Clear every item with this title. True if any was cooling down.
     pub fn reset(&mut self, title: &str) -> bool {
-        self.rejected.remove(title).is_some()
+        let before = self.rejected.len();
+        self.rejected.retain(|_, (t, _, _)| t != title);
+        self.rejected.len() != before
     }
 }
 
@@ -593,15 +600,29 @@ mod tests {
     #[test]
     fn cooldown_expires_and_resets() {
         let mut c = Cooldowns::new(Duration::from_millis(50));
-        c.reject("a");
-        assert!(c.blocked("a").is_some());
-        assert!(c.blocked("b").is_none());
+        c.reject("1", "a");
+        assert!(c.blocked("1").is_some());
+        assert!(c.blocked("2").is_none());
         std::thread::sleep(Duration::from_millis(60));
-        assert!(c.blocked("a").is_none());
-        c.reject("a");
+        assert!(c.blocked("1").is_none());
+        c.reject("1", "a");
         assert!(c.reset("a"));
-        assert!(c.blocked("a").is_none());
+        assert!(c.blocked("1").is_none());
         assert!(!c.reset("a"));
+    }
+    #[test]
+    fn cooldown_keyed_by_id_reset_by_title() {
+        let mut c = Cooldowns::new(Duration::from_secs(60));
+        // Two items share a title: rejecting one doesn't block the other.
+        c.reject("1", "Twin");
+        assert!(c.blocked("1").is_some());
+        assert!(c.blocked("2").is_none());
+        c.reject("2", "Twin");
+        c.reject("3", "Other");
+        // Reset by title clears both twins, not the other item.
+        assert!(c.reset("Twin"));
+        assert!(c.blocked("1").is_none() && c.blocked("2").is_none());
+        assert!(c.blocked("3").is_some());
     }
     #[test]
     fn bare_parent_warned() {

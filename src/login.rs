@@ -601,7 +601,8 @@ impl Login {
             .collect())
     }
 
-    /// Clear an item's rejection cooldown. True if it was cooling down.
+    /// Clear the rejection cooldown of every item with this title. True if
+    /// any was cooling down.
     pub fn reset(&self, title: &str) -> bool {
         self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).reset(title)
     }
@@ -629,9 +630,16 @@ impl Login {
             candidates,
         };
         let item: OpItem = match name {
-            Some(n) => match matches.iter().find(|i| i.title == n) {
-                Some(i) => (*i).clone(),
-                None => return Ok(no_match(format!("no item \"{n}\" in the vault matches {host}"), Vec::new())),
+            Some(n) => match matches.iter().filter(|i| i.title == n).collect::<Vec<_>>().as_slice() {
+                [] => return Ok(no_match(format!("no item \"{n}\" in the vault matches {host}"), Vec::new())),
+                [i] => (**i).clone(),
+                dups => {
+                    // Never guess between items that share a title.
+                    return Ok(no_match(
+                        format!("{} items named \"{n}\" match {host}; rename one in 1Password", dups.len()),
+                        dups.iter().map(|i| i.title.clone()).collect(),
+                    ));
+                }
             },
             None => match matches.as_slice() {
                 [] => return Ok(no_match(format!("no 1Password item matches {host}"), Vec::new())),
@@ -651,7 +659,7 @@ impl Login {
             reason: None,
             candidates: Vec::new(),
         };
-        let blocked = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).blocked(&item.title);
+        let blocked = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).blocked(&item.id);
         if let Some(at) = blocked {
             out.reason = Some(format!("{} was rejected at {}; check it in 1Password", item.title, rfc3339(at)));
             return Ok(out);
@@ -714,7 +722,7 @@ impl Login {
         };
         let reject = |out: &mut LoginResult, reason: String, secret_sent: Option<Kind>| {
             if secret_sent.is_some() {
-                self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).reject(&item.title);
+                self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).reject(&item.id, &item.title);
             }
             out.status = LoginStatus::NeedsHuman;
             out.reason = Some(reason);
