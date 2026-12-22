@@ -176,6 +176,21 @@ fn stabilize(t: &mut Tab, snap: &mut Snapshot) {
     snap.refs = refs;
 }
 
+/// Agents may only send tabs to http(s) pages or exactly `about:blank`:
+/// `file:` would read local files and `chrome:` pages expose saved
+/// passwords and settings. (Navigations a page starts itself are the
+/// browser's business.)
+pub fn check_url(url: &str) -> Result<()> {
+    if url == "about:blank" {
+        return Ok(());
+    }
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    match scheme.as_deref() {
+        Some("http" | "https") => Ok(()),
+        _ => bail!("bad_request: only http(s) URLs are allowed"),
+    }
+}
+
 fn tab_num(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
 }
@@ -481,6 +496,7 @@ impl BrowserPool {
         if !crate::paths::valid_profile_name(profile) {
             bail!("invalid_profile: '{profile}' (use a-z, 0-9, '-'; max 32; no leading '-')");
         }
+        check_url(url)?;
         // Launch, target creation and registration are one step per profile.
         let lock = self.profile_lock(profile);
         let guard = lock.lock().await;
@@ -574,6 +590,7 @@ impl BrowserPool {
     }
 
     pub async fn navigate(&self, tab: &str, url: &str) -> Result<Snapshot> {
+        check_url(url)?;
         let h = self.tab_handle(tab).await?;
         let r: Result<Snapshot> = async {
             let settled = self.go(tab, &h, url).await?;

@@ -13,7 +13,7 @@ const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 fn tools() -> Value {
     let tab = json!({"type":"string","description":"Tab id such as t1."});
-    let url = json!({"type":"string","description":"Absolute URL."});
+    let url = json!({"type":"string","description":"Absolute http(s) URL (or about:blank)."});
     json!([
         {"name":"open","description":"Open a URL in a new tab of a named browser profile (profiles keep their logins); returns the tab id. Call snapshot next to read the page.",
          "inputSchema":{"type":"object","properties":{"profile":{"type":"string","description":"Profile name, e.g. work."},"url":url},"required":["profile","url"]}},

@@ -261,7 +261,7 @@ async fn bad_url_is_navigation_failed() {
     let pool = BrowserPool::new(Display::Headless);
     let r: anyhow::Result<()> = async {
         pool.open("pool-badurl", &format!("{base}/a")).await?;
-        let e = pool.navigate("t1", "not a url").await.unwrap_err();
+        let e = pool.navigate("t1", "http://127.0.0.1:1/").await.unwrap_err();
         assert!(e.to_string().starts_with("navigation_failed:"), "{e}");
         Ok(())
     }
@@ -454,6 +454,38 @@ async fn stale_profile_lock_is_removed() {
     std::os::unix::fs::symlink(format!("{}-{dead_pid}", host.trim()), dir.join("SingletonLock")).unwrap();
     let pool = BrowserPool::new(Display::Headless);
     let r = pool.open("pool-stale-lock", "about:blank").await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn only_http_urls_allowed() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        let secret = tempfile::NamedTempFile::new()?;
+        let file_url = format!("file://{}", secret.path().display());
+        for bad in [file_url.as_str(), "chrome://password-manager/passwords", "javascript:alert(1)", " file:///etc/passwd", "about:settings", "not a url"] {
+            let e = pool.open("pool-scheme", bad).await.unwrap_err().to_string();
+            assert_eq!(e, "bad_request: only http(s) URLs are allowed", "open {bad}");
+        }
+        assert!(pool.browser_pid("pool-scheme").is_none(), "a rejected open must not launch a browser");
+        pool.open("pool-scheme", "about:blank").await?;
+        pool.navigate("t1", &format!("{base}/a")).await?;
+        for bad in [file_url.as_str(), "chrome://password-manager/passwords", "CHROME://settings", "view-source:http://x/"] {
+            let e = pool.navigate("t1", bad).await.unwrap_err().to_string();
+            assert_eq!(e, "bad_request: only http(s) URLs are allowed", "navigate {bad}");
+        }
+        let info = pool.open("pool-scheme", &format!("{base}/a")).await?;
+        assert_eq!(info.title, "Page A");
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"), "t1 stayed on its page");
+        Ok(())
+    }
+    .await;
     pool.shutdown().await;
     r.unwrap();
 }
