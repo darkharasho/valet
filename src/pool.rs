@@ -103,8 +103,9 @@ impl Drop for WatcherGuard {
 #[derive(Default)]
 struct Inner {
     tabs: HashMap<String, Tab>,
-    /// Ids of tabs whose browser died, so they keep answering `browser_exited:`.
-    dead: HashSet<String>,
+    /// Tabs whose browser died (id -> profile), so they keep answering
+    /// `browser_exited:`.
+    dead: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -245,7 +246,7 @@ impl BrowserPool {
                 .collect();
             for id in ids {
                 inner.tabs.remove(&id);
-                inner.dead.insert(id);
+                inner.dead.insert(id, profile.to_owned());
             }
         }
         if let Some(e) = entry {
@@ -406,7 +407,7 @@ impl BrowserPool {
     pub async fn tab_handle(&self, tab: &str) -> Result<TabHandle> {
         let h = {
             let inner = self.state.inner.lock().unwrap();
-            if inner.dead.contains(tab) {
+            if inner.dead.contains_key(tab) {
                 bail!("browser_exited: the browser for tab {tab} exited; open a new tab");
             }
             let t = inner.tabs.get(tab).ok_or_else(|| anyhow!("unknown_tab: no tab '{tab}'"))?;
@@ -455,6 +456,12 @@ impl BrowserPool {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
             t.last_text = text.to_owned();
         }
+    }
+
+    /// The profile a tab belongs to, if Valet knows the tab.
+    pub fn tab_profile(&self, tab: &str) -> Option<String> {
+        let inner = self.state.inner.lock().unwrap();
+        inner.tabs.get(tab).map(|t| t.profile.clone()).or_else(|| inner.dead.get(tab).cloned())
     }
 
     /// Text of the tab's latest snapshot (empty if none yet).
@@ -648,7 +655,7 @@ impl BrowserPool {
     }
 
     pub async fn close(&self, tab: &str) -> Result<()> {
-        if self.state.inner.lock().unwrap().dead.remove(tab) {
+        if self.state.inner.lock().unwrap().dead.remove(tab).is_some() {
             return Ok(());
         }
         let h = self.tab_handle(tab).await?;

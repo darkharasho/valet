@@ -271,6 +271,7 @@ fn base_entry(client: &str, method: &str) -> AuditEntry {
         r#ref: None,
         action: None,
         value_len: None,
+        opened_tabs: None,
         ok: true,
         error: None,
     }
@@ -310,11 +311,14 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
             let p: OpenP = params(p)?;
             entry.profile = Some(p.profile.clone());
             entry.url = Some(p.url.clone());
-            Ok(serde_json::to_value(pool.open(&p.profile, &p.url).await?)?)
+            let info = pool.open(&p.profile, &p.url).await?;
+            entry.tab = Some(info.tab.clone());
+            Ok(serde_json::to_value(info)?)
         }
         "navigate" => {
             let p: NavP = params(p)?;
             entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
             entry.url = Some(p.url.clone());
             let s = pool.navigate(&p.tab, &p.url).await?;
             Ok(json!({ "text": s.text, "truncated": s.truncated }))
@@ -322,6 +326,7 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
         "snapshot" => {
             let p: TabP = params(p)?;
             entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
             let s = pool.snapshot(&p.tab).await?;
             Ok(json!({ "text": s.text, "truncated": s.truncated }))
         }
@@ -329,18 +334,23 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
             let p: ActP = params(p)?;
             let action = p.action_name();
             *entry = AuditEntry::for_act(&entry.client, &p.tab, &p.r#ref, action, p.value.as_deref());
+            entry.profile = pool.tab_profile(&p.tab);
             let r = actions::act(pool, &p.tab, &p.r#ref, p.action, p.value.as_deref()).await?;
+            entry.url = Some(r.url.clone());
+            entry.opened_tabs = Some(r.opened_tabs.clone());
             Ok(serde_json::to_value(r)?)
         }
         "screenshot" => {
             let p: TabP = params(p)?;
             entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
             let png = pool.screenshot(&p.tab).await?;
             Ok(json!({ "png_base64": base64::engine::general_purpose::STANDARD.encode(png) }))
         }
         "close" => {
             let p: TabP = params(p)?;
             entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
             pool.close(&p.tab).await?;
             Ok(json!({}))
         }

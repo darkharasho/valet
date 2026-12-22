@@ -223,11 +223,19 @@ async fn audit_records_calls() {
     let open = mine.iter().find(|v| v["method"] == "open").expect("open audited");
     assert_eq!(open["profile"], "daemon-audit");
     assert_eq!(open["ok"], true);
+    let tab = open["tab"].as_str().expect("open records the new tab id");
+    let snap = mine.iter().find(|v| v["method"] == "snapshot").expect("snapshot audited");
+    assert_eq!((snap["profile"].as_str(), snap["tab"].as_str()), (Some("daemon-audit"), Some(tab)), "{snap}");
     let act = mine.iter().find(|v| v["method"] == "act" && v["ok"] == true).expect("act audited");
     assert_eq!(act["action"], "type");
     assert_eq!(act["value_len"], 11);
+    assert_eq!((act["profile"].as_str(), act["tab"].as_str()), (Some("daemon-audit"), Some(tab)), "{act}");
+    assert!(act["url"].as_str().is_some_and(|u| u.ends_with("/a")), "{act}");
+    assert_eq!(act["opened_tabs"], json!([]), "{act}");
     let bad = mine.iter().find(|v| v["method"] == "act" && v["ok"] == false).expect("failed act audited");
     assert!(bad["error"].as_str().unwrap().starts_with("stale_ref"));
+    assert_eq!(bad["profile"], "daemon-audit", "{bad}");
+    assert!(mine.iter().filter(|v| v["method"] != "act").all(|v| v.get("opened_tabs").is_none()), "opened_tabs only on act");
     assert!(mine.iter().all(|v| v["method"] != "ping"), "ping not audited");
 }
 

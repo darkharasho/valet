@@ -24,6 +24,9 @@ pub struct AuditEntry {
     pub r#ref: Option<String>,
     pub action: Option<String>,
     pub value_len: Option<usize>,
+    /// Tabs an `act` opened (popups, target=_blank).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_tabs: Option<Vec<String>>,
     pub ok: bool,
     pub error: Option<String>,
 }
@@ -41,6 +44,7 @@ impl AuditEntry {
             r#ref: Some(r.to_string()),
             action: Some(action.to_string()),
             value_len: value.map(|v| v.chars().count()),
+            opened_tabs: None,
             ok: true,
             error: None,
         }
