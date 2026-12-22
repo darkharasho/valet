@@ -68,6 +68,35 @@ fn cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+/// What the private display runs on.
+const PRIVATE_TOOLS: &[&str] = &["dbus-run-session", "kwin_wayland"];
+
+/// The tools in `tools` that no directory of `path` has as an executable.
+fn missing_tools<'a>(path: &str, tools: &[&'a str]) -> Vec<&'a str> {
+    use std::os::unix::fs::PermissionsExt;
+    tools
+        .iter()
+        .copied()
+        .filter(|t| {
+            !std::env::split_paths(path).any(|d| {
+                std::fs::metadata(d.join(t)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+        })
+        .collect()
+}
+
+/// A KWin socket name unique to this launch: two profiles (or a relaunch
+/// racing the old KWin's exit) never share a display.
+fn kwin_socket_name(profile: &Path) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name: String = profile
+        .file_name()
+        .map(|f| f.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect())
+        .unwrap_or_default();
+    format!("valet-{}-{name}-{n}", std::process::id())
+}
+
 fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most buf.len() bytes into our buffer.
@@ -136,26 +165,36 @@ impl Browser {
             Display::Private => {
                 // Private D-Bus + virtual KWin; Chromium runs inside it and
                 // KWin goes away with it. dbus-run-session and sh pass fds
-                // 3 and 4 through to Chromium; KWin gets neither.
-                let sock = format!("valet-{}", std::process::id());
+                // 3 and 4 through to Chromium; KWin gets neither. Their
+                // stderr goes to ours (the daemon log).
+                let missing = missing_tools(&std::env::var("PATH").unwrap_or_default(), PRIVATE_TOOLS);
+                if !missing.is_empty() {
+                    bail!(
+                        "the private display needs {} on PATH (missing: {}); install it or set VALET_DISPLAY=headless",
+                        PRIVATE_TOOLS.join(" and "),
+                        missing.join(", ")
+                    );
+                }
+                let sock = kwin_socket_name(profile);
                 let quoted: Vec<String> = std::iter::once(chrome.display().to_string())
                     .chain(args)
                     .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
                     .collect();
                 let script = format!(
-                    "kwin_wayland --virtual --no-lockscreen --socket {sock} --width 1280 --height 900 >/dev/null 2>&1 3<&- 4>&- & K=$!; \
+                    "kwin_wayland --virtual --no-lockscreen --socket {sock} --width 1280 --height 900 >/dev/null 3<&- 4>&- & K=$!; \
                      trap 'kill $K 2>/dev/null' EXIT; trap 'exit 143' TERM INT; \
                      for i in $(seq 100); do [ -S \"$XDG_RUNTIME_DIR/{sock}\" ] && break; sleep 0.1; done; \
+                     [ -S \"$XDG_RUNTIME_DIR/{sock}\" ] || {{ echo 'valet: kwin_wayland did not start' >&2; exit 1; }}; \
                      WAYLAND_DISPLAY={sock} {}",
                     quoted.join(" ")
                 );
                 let mut c = Command::new("dbus-run-session");
-                c.args(["--", "sh", "-c", &script]).env_remove("DISPLAY");
+                c.args(["--", "sh", "-c", &script]).env_remove("DISPLAY").stderr(Stdio::inherit());
                 c
             }
             _ => {
                 let mut c = Command::new(&chrome);
-                c.args(&args);
+                c.args(&args).stderr(Stdio::null());
                 c
             }
         };
@@ -163,7 +202,7 @@ impl Browser {
         let (cmd_read, cmd_write) = cloexec_pipe()?;
         let (resp_read, resp_write) = cloexec_pipe()?;
         let (child_in, child_out) = (cmd_read.as_raw_fd(), resp_write.as_raw_fd());
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).process_group(0);
         // SAFETY: only async-signal-safe calls (fcntl, dup2) between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
@@ -279,5 +318,32 @@ impl Drop for Browser {
             let _ = self.child.wait();
             self.reaped = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kwin_socket_unique_per_launch() {
+        let a = kwin_socket_name(Path::new("/p/google-dev"));
+        let b = kwin_socket_name(Path::new("/p/google-dev"));
+        let c = kwin_socket_name(Path::new("/p/apple-dev"));
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("valet-{}-google-dev-", std::process::id())), "{a}");
+        assert!(c.contains("-apple-dev-"), "{c}");
+        assert!(a.len() < 64);
+    }
+
+    #[test]
+    fn missing_tools_found_on_path() {
+        let d = tempfile::tempdir().unwrap();
+        let tool = d.path().join("kwin_wayland");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("/nonexistent:{}", d.path().display());
+        assert_eq!(missing_tools(&path, PRIVATE_TOOLS), ["dbus-run-session"]);
+        assert_eq!(missing_tools("", PRIVATE_TOOLS), PRIVATE_TOOLS);
     }
 }
