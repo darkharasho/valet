@@ -12,7 +12,9 @@ pub fn home() -> PathBuf {
 }
 
 fn env_dir(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+    // Relative values are invalid (XDG) and would differ between a client
+    // and the daemon, which runs from /.
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 fn valet_home() -> Option<PathBuf> {

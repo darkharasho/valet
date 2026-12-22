@@ -178,6 +178,11 @@ async fn upload_and_scroll() {
         let f = f.expect("file input ref");
         let e = act(&pool, "t1", &f, Action::Upload, Some("/nonexistent")).await.unwrap_err();
         assert!(e.to_string().starts_with("bad_request:"), "{e}");
+        // Relative paths would resolve against the daemon's cwd: refused,
+        // even when such a file exists there.
+        assert!(std::path::Path::new("Cargo.toml").is_file());
+        let e = act(&pool, "t1", &f, Action::Upload, Some("Cargo.toml")).await.unwrap_err();
+        assert_eq!(e.to_string(), "bad_request: upload path must be absolute");
         let tmp = tempfile::NamedTempFile::new()?;
         act(&pool, "t1", &f, Action::Upload, Some(tmp.path().to_str().unwrap())).await?;
         let b = find_ref(&s.text, "button \"Bottom\"");

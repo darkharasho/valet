@@ -199,7 +199,14 @@ fn spawn_daemon(exe: &Path) -> Result<()> {
         std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&log)
     };
     let mut cmd = Command::new(exe);
-    cmd.arg("serve").stdin(Stdio::null()).stdout(open()?).stderr(open()?);
+    // Run from / so nothing depends on the caller's directory, and keep the
+    // client's token out of the daemon's (and Chromium's) environment.
+    cmd.arg("serve")
+        .current_dir("/")
+        .env_remove("VALET_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(open()?)
+        .stderr(open()?);
     // SAFETY: setsid is async-signal-safe and runs between fork and exec.
     unsafe {
         cmd.pre_exec(|| {

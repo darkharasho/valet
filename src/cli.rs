@@ -60,6 +60,11 @@ async fn go(cmd: Remote, json_out: bool, token: String) -> Result<()> {
             let mut p = json!({"tab": tab, "ref": element, "action": action});
             if let Some(v) = value {
                 p["value"] = json!(v);
+                // The daemon runs elsewhere; send it an absolute path.
+                if action == "upload" {
+                    let abs = std::path::absolute(v).with_context(|| format!("resolving {v}"))?;
+                    p["value"] = json!(abs.to_string_lossy());
+                }
             }
             ("act", p)
         }

@@ -195,6 +195,11 @@ async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action
         }
         Action::Upload => {
             let v = value.ok_or_else(|| anyhow!("bad_request: upload needs value (a file path)"))?;
+            // A relative path would resolve against the daemon's cwd, not
+            // the caller's (the CLI makes paths absolute before sending).
+            if !std::path::Path::new(v).is_absolute() {
+                bail!("bad_request: upload path must be absolute");
+            }
             if !std::path::Path::new(v).is_file() {
                 bail!("bad_request: no such file: {v}");
             }

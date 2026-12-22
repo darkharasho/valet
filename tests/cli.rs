@@ -2,7 +2,14 @@ mod common;
 use std::process::{Command, Output};
 
 fn valet(token: Option<&str>, args: &[&str]) -> Output {
+    valet_in(None, token, args)
+}
+
+fn valet_in(cwd: Option<&std::path::Path>, token: Option<&str>, args: &[&str]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_valet"));
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
     c.args(args)
         .env("VALET_HOME", common::test_home())
         .env("VALET_DISPLAY", "headless")
@@ -37,7 +44,7 @@ async fn cli_end_to_end() {
     let home = common::test_home();
     let base = common::serve_html(vec![(
         "/",
-        "<html><head><title>CLI Page</title></head><body><a href=\"/\">Go</a></body></html>".to_owned(),
+        "<html><head><title>CLI Page</title></head><body><a href=\"/\">Go</a><input type=\"file\" aria-label=\"Doc\"></body></html>".to_owned(),
     )])
     .await;
     let url = format!("{base}/");
@@ -64,6 +71,14 @@ async fn cli_end_to_end() {
     let snap = out(&o);
     let l = snap.lines().find(|l| l.contains("Go")).unwrap_or_else(|| panic!("no link:\n{snap}"));
     let r = &l[l.rfind(" [").unwrap() + 2..l.len() - 1];
+
+    // A relative upload path is resolved in the caller's directory.
+    let l = snap.lines().find(|l| l.contains("Doc")).unwrap_or_else(|| panic!("no file input:\n{snap}"));
+    let doc = &l[l.rfind(" [").unwrap() + 2..l.len() - 1];
+    let updir = tempfile::tempdir().unwrap();
+    std::fs::write(updir.path().join("up.txt"), "hi").unwrap();
+    let o = valet_in(Some(updir.path()), t, &["act", "t1", doc, "upload", "up.txt"]);
+    assert!(o.status.success(), "{}", err(&o));
 
     let o = valet(t, &["act", "t1", r, "click"]);
     assert!(o.status.success(), "{}", err(&o));
