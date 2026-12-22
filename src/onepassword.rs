@@ -239,6 +239,12 @@ fn scrub(s: &str, token: Option<&str>) -> String {
     out.trim().chars().take(300).collect()
 }
 
+/// `op` stderr that reads like the service-account token was refused.
+fn auth_failure(stderr: &str) -> bool {
+    let low = stderr.to_ascii_lowercase();
+    ["authenticat", "unauthorized", "invalid token", "expired", "revoked"].iter().any(|w| low.contains(w))
+}
+
 fn unavailable(msg: &str) -> anyhow::Error {
     anyhow::anyhow!("onepassword_unavailable: {msg}")
 }
@@ -344,14 +350,26 @@ impl Op {
         Ok(g)
     }
 
+    /// Forget the cached token and item list; the next call reads the
+    /// token again through the desktop app (`valet op check`).
+    pub async fn forget_token(&self) {
+        *self.token.lock().await = None;
+        *self.list.lock().await = None;
+    }
+
     /// Run an item command with the token in env; errors are scrubbed.
+    /// An error that looks like the token itself failed (changed, expired,
+    /// revoked) drops the cached token, so the next call re-reads it.
     async fn item_cmd(&self, args: &[&str]) -> Result<Out> {
-        let g = self.ensure_token().await?;
+        let mut g = self.ensure_token().await?;
         let tok = g.as_ref();
         let out = self.run(args, tok, self.other_timeout).await?;
         if !out.ok {
             // Caller decides whether a failure is meaningful; scrub stderr now.
             let stderr = scrub(&out.stderr, tok.map(|t| t.expose()));
+            if auth_failure(&stderr) {
+                *g = None;
+            }
             return Ok(Out {
                 ok: false,
                 stdout: String::new(),
@@ -561,6 +579,17 @@ mod tests {
         assert_eq!(m[0].title, "Google dev");
         assert!(parse_item_list("{}").is_err());
     }
+    #[test]
+    fn auth_failures() {
+        assert!(auth_failure("[ERROR] 401: Unauthorized"));
+        assert!(auth_failure("authentication required"));
+        assert!(auth_failure("Invalid token"));
+        assert!(auth_failure("service account token expired"));
+        assert!(auth_failure("token was revoked"));
+        assert!(!auth_failure("connection reset by peer"));
+        assert!(!auth_failure("item not found"));
+    }
+
     #[test]
     fn cooldown_expires_and_resets() {
         let mut c = Cooldowns::new(Duration::from_millis(50));

@@ -81,7 +81,7 @@ Valet reads `op://Private/Valet service account/credential` and the vault `Agent
 { "onepassword": { "token_ref": "op://Private/Valet service account/credential", "vault": "Agent Browser" } }
 ```
 
-The first `login` after the daemon starts asks the 1Password desktop app to approve reading the token. Run `valet op check` once per session, while you are at the machine, so that approval happens while you are watching.
+The first `login` after the daemon starts asks the 1Password desktop app to approve reading the token. Run `valet op check` once per session, while you are at the machine, so that approval happens while you are watching. If the service-account token changes, `valet op check` re-reads it (a token that 1Password refuses is also dropped, and the next call reads it again).
 
 ## Human handoff
 

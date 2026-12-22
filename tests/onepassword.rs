@@ -194,3 +194,41 @@ async fn no_otp_is_none() {
     let r = Rig::new();
     assert!(r.op().otp("n1").await.unwrap().is_none());
 }
+
+fn reads(r: &Rig) -> usize {
+    r.log().lines().filter(|l| l.starts_with("read ")).count()
+}
+
+#[tokio::test]
+async fn auth_error_drops_cached_token() {
+    let r = Rig::new();
+    let op = r.op();
+    op.credentials("g1").await.unwrap();
+    std::fs::write(r.path("item_err"), "[ERROR] 2026/12/22 401: Unauthorized: Invalid token").unwrap();
+    assert!(op.items().await.is_err());
+    std::fs::remove_file(r.path("item_err")).unwrap();
+    op.items().await.unwrap();
+    assert_eq!(reads(&r), 2, "{}", r.log());
+}
+
+#[tokio::test]
+async fn other_item_error_keeps_token() {
+    let r = Rig::new();
+    let op = r.op();
+    op.credentials("g1").await.unwrap();
+    std::fs::write(r.path("item_err"), "[ERROR] connection reset by peer").unwrap();
+    assert!(op.items().await.is_err());
+    std::fs::remove_file(r.path("item_err")).unwrap();
+    op.items().await.unwrap();
+    assert_eq!(reads(&r), 1, "{}", r.log());
+}
+
+#[tokio::test]
+async fn op_check_rereads_token() {
+    let r = Rig::new();
+    let login = valet::login::Login::new(r.op(), false);
+    login.check().await.unwrap();
+    login.check().await.unwrap();
+    assert_eq!(reads(&r), 2, "{}", r.log());
+    assert_eq!(r.log().lines().filter(|l| l.starts_with("item list")).count(), 2, "{}", r.log());
+}

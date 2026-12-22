@@ -588,7 +588,9 @@ impl Login {
     }
 
     /// Every item in the vault, with a warning for bare-parent websites.
+    /// Reads the token afresh, so a changed token is picked up.
     pub async fn check(&self) -> Result<Vec<(OpItem, Option<String>)>> {
+        self.op.forget_token().await;
         let items = self.op.items().await?;
         Ok(items
             .into_iter()
