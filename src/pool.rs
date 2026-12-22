@@ -37,14 +37,53 @@ pub struct DialogInfo {
     pub accepted: bool,
 }
 
+/// Most dialogs kept per tab between reports; the rest are only counted.
+const MAX_DIALOGS: usize = 20;
+/// Longest dialog message kept, in characters.
+const MAX_DIALOG_CHARS: usize = 300;
+
+/// Dialogs a tab dismissed since they were last reported. Bounded, so a
+/// page firing endless alerts can't grow the daemon or flood the agent.
+#[derive(Default)]
+struct DialogLog {
+    kept: Vec<DialogInfo>,
+    dropped: usize,
+}
+
+impl DialogLog {
+    fn push(&mut self, kind: String, message: &str, accepted: bool) {
+        if self.kept.len() >= MAX_DIALOGS {
+            self.dropped += 1;
+            return;
+        }
+        let mut kept: String = message.chars().take(MAX_DIALOG_CHARS).collect();
+        if kept.len() < message.len() {
+            kept.push('…');
+        }
+        self.kept.push(DialogInfo { kind, message: kept, accepted });
+    }
+
+    /// Everything since the last take, with a final `more` entry counting
+    /// the dialogs that weren't kept.
+    fn take(&mut self) -> Vec<DialogInfo> {
+        let mut out = std::mem::take(&mut self.kept);
+        if self.dropped > 0 {
+            out.push(DialogInfo {
+                kind: "more".into(),
+                message: format!("{} more dialogs dismissed", self.dropped),
+                accepted: true,
+            });
+            self.dropped = 0;
+        }
+        out
+    }
+}
+
 /// `# Dialog dismissed: <kind> "<message>"` lines, one per dialog.
 fn dialog_lines(dialogs: &[DialogInfo]) -> String {
     dialogs
         .iter()
-        .map(|d| {
-            let msg: String = d.message.chars().take(300).collect();
-            format!("# Dialog dismissed: {} {msg:?}\n", d.kind)
-        })
+        .map(|d| format!("# Dialog dismissed: {} {:?}\n", d.kind, d.message))
         .collect()
 }
 
@@ -107,7 +146,7 @@ struct Tab {
     /// Text of the tab's latest snapshot (what the agent last saw).
     last_text: String,
     /// Dialogs dismissed since they were last reported.
-    dialogs: Vec<DialogInfo>,
+    dialogs: DialogLog,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -393,7 +432,7 @@ impl BrowserPool {
                     }
                     let Some(state) = weak.upgrade() else { break };
                     if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
-                        tab.dialogs.push(DialogInfo { kind, message, accepted });
+                        tab.dialogs.push(kind, &message, accepted);
                     }
                     continue;
                 }
@@ -443,7 +482,7 @@ impl BrowserPool {
                 doc_loader: String::new(),
                 doc_refs: HashMap::new(),
                 last_text: String::new(),
-                dialogs: Vec::new(),
+                dialogs: DialogLog::default(),
                 watcher,
             },
         );
@@ -529,7 +568,7 @@ impl BrowserPool {
 
     /// Dialogs dismissed on the tab since the last call that reported them.
     pub fn take_dialogs(&self, tab: &str) -> Vec<DialogInfo> {
-        self.state.inner.lock().unwrap().tabs.get_mut(tab).map(|t| std::mem::take(&mut t.dialogs)).unwrap_or_default()
+        self.state.inner.lock().unwrap().tabs.get_mut(tab).map(|t| t.dialogs.take()).unwrap_or_default()
     }
 
     /// The profile a tab belongs to, if Valet knows the tab.
@@ -857,5 +896,36 @@ impl BrowserPool {
                 b.shutdown(Duration::from_secs(5)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod dialog_log_tests {
+    use super::*;
+
+    #[test]
+    fn long_messages_are_cut() {
+        let mut log = DialogLog::default();
+        log.push("alert".into(), &"x".repeat(10_000), true);
+        log.push("alert".into(), "short", true);
+        log.push("alert".into(), &"y".repeat(MAX_DIALOG_CHARS), true);
+        let got = log.take();
+        assert_eq!(got[0].message.chars().count(), MAX_DIALOG_CHARS + 1);
+        assert!(got[0].message.ends_with('…'));
+        assert_eq!(got[1].message, "short");
+        assert_eq!(got[2].message, "y".repeat(MAX_DIALOG_CHARS), "exactly at the cap: not cut");
+    }
+
+    #[test]
+    fn floods_are_counted_not_kept() {
+        let mut log = DialogLog::default();
+        for _ in 0..1000 {
+            log.push("alert".into(), "spam", true);
+        }
+        let got = log.take();
+        assert_eq!(got.len(), MAX_DIALOGS + 1);
+        let last = got.last().unwrap();
+        assert_eq!((last.kind.as_str(), last.message.as_str()), ("more", "980 more dialogs dismissed"));
+        assert!(log.take().is_empty(), "take resets the log");
     }
 }

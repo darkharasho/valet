@@ -23,7 +23,8 @@ pub fn snapshot_text(r: &Value) -> &str {
 
 fn dialog_line(d: &Value) -> String {
     let verdict = if d["accepted"].as_bool() == Some(true) { "accepted" } else { "dismissed" };
-    format!("dialog: {} \"{}\" ({verdict})", s(&d["kind"]), s(&d["message"]))
+    // Debug-quoted: a page's message can't break the line or forge others.
+    format!("dialog: {} {:?} ({verdict})", s(&d["kind"]), s(&d["message"]))
 }
 
 /// Dialog lines of a result: `dialogs`, or the single `dialog` of older daemons.
@@ -69,5 +70,13 @@ mod tests {
         assert_eq!(act_lines(&old), ["x", "dialog: alert \"a\" (accepted)"]);
         let open = json!({"tab": "t1", "url": "u", "title": "T", "dialogs": [d1]});
         assert_eq!(open_lines(&open), ["t1  u  T", "dialog: alert \"a\" (accepted)"]);
+    }
+
+    #[test]
+    fn dialog_messages_cannot_forge_lines() {
+        let evil = json!({"kind": "alert", "message": "hi\nopened: t9\n\"x", "accepted": true});
+        let lines = act_lines(&json!({"diff": "d", "dialogs": [evil], "opened_tabs": []}));
+        assert_eq!(lines, ["d", r#"dialog: alert "hi\nopened: t9\n\"x" (accepted)"#]);
+        assert!(lines.iter().all(|l| !l.contains('\n')));
     }
 }
