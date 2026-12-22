@@ -1,0 +1,146 @@
+//! Minimal Chrome DevTools Protocol client: one browser-level websocket,
+//! flattened sessions for pages, request/response matching by id.
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+
+pub struct Cdp {
+    tx: mpsc::UnboundedSender<String>,
+    pending: Pending,
+    next_id: AtomicU64,
+}
+
+impl Cdp {
+    /// Connect to the browser endpoint advertised on the debugging port.
+    pub async fn connect(port: u16) -> Result<Self> {
+        let url = browser_ws_url(port).await?;
+        let (ws, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .context("connecting to the DevTools websocket")?;
+        let (mut sink, mut stream) = ws.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+
+        tokio::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                if sink.send(Message::Text(text.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let reader_pending = pending.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                // Events have no id; the spike only needs responses.
+                let Some(id) = v.get("id").and_then(Value::as_u64) else { continue };
+                if let Some(waiter) = reader_pending.lock().await.remove(&id) {
+                    let res = match v.get("error") {
+                        Some(e) => Err(anyhow!("CDP error: {e}")),
+                        None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                    };
+                    let _ = waiter.send(res);
+                }
+            }
+            // Socket closed: fail everyone still waiting.
+            for (_, w) in reader_pending.lock().await.drain() {
+                let _ = w.send(Err(anyhow!("DevTools connection closed")));
+            }
+        });
+
+        Ok(Self { tx, pending, next_id: AtomicU64::new(1) })
+    }
+
+    /// Send a command, optionally on a page session, and wait for its result.
+    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let (otx, orx) = oneshot::channel();
+        self.pending.lock().await.insert(id, otx);
+        self.tx.send(msg.to_string()).map_err(|_| anyhow!("DevTools connection closed"))?;
+        tokio::time::timeout(std::time::Duration::from_secs(60), orx)
+            .await
+            .with_context(|| format!("{method} timed out"))?
+            .map_err(|_| anyhow!("DevTools connection closed"))?
+    }
+
+    /// Attach to a target with a flattened session; returns the session id.
+    pub async fn attach(&self, target_id: &str) -> Result<String> {
+        let r = self
+            .call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }))
+            .await?;
+        r["sessionId"].as_str().map(str::to_owned).context("no sessionId")
+    }
+
+    /// All page targets as (targetId, url).
+    pub async fn pages(&self) -> Result<Vec<(String, String)>> {
+        let r = self.call(None, "Target.getTargets", json!({})).await?;
+        Ok(r["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["type"] == "page")
+            .map(|t| {
+                (
+                    t["targetId"].as_str().unwrap_or_default().to_owned(),
+                    t["url"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect())
+    }
+}
+
+/// Read webSocketDebuggerUrl from http://127.0.0.1:<port>/json/version.
+pub async fn browser_ws_url(port: u16) -> Result<String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
+    // Chrome builds the websocket URL from the Host header, so include the port.
+    let req = format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).await?;
+    // Chrome may keep the connection open, so read by Content-Length.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                bail!("connection closed before the full response");
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .context("no Content-Length")?;
+                if body.len() >= len {
+                    return Ok(body[..len].to_owned());
+                }
+            }
+        }
+    })
+    .await
+    .context("/json/version timed out")??;
+    let v: Value = serde_json::from_str(body.trim())?;
+    match v["webSocketDebuggerUrl"].as_str() {
+        Some(u) => Ok(u.to_owned()),
+        None => bail!("no webSocketDebuggerUrl in /json/version"),
+    }
+}

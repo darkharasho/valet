@@ -7,3 +7,10 @@ license = "MIT"
 repository = "https://github.com/darkharasho/valet"
 
 [dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-tungstenite = "0.30.0"
