@@ -896,7 +896,9 @@ impl BrowserPool {
         }
     }
 
+    /// Takes the tab lock, so it never captures a page mid-login.
     pub async fn screenshot(&self, tab: &str) -> Result<Vec<u8>> {
+        let _lock = self.lock_tab(tab).await?;
         let h = self.tab_handle(tab).await?;
         let r: Result<Vec<u8>> = async {
             let shot = h.cdp.call(Some(&h.session), "Page.captureScreenshot", json!({ "format": "png" })).await?;

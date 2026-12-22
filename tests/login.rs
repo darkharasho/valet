@@ -649,6 +649,7 @@ async fn unresponsive_page_is_not_rejection() {
         assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
         assert_eq!(res.reason.as_deref(), Some("the sign-in page didn't respond"));
         assert_eq!(eval(&pool, "t1", "sessionStorage.stuck").await, "1");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
         assert!(!login.reset("Test site"), "no evidence of rejection, but cooled down");
         Ok(())
     }
@@ -787,6 +788,7 @@ async fn focus_lost_before_enter_needs_human() {
         assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
         assert_eq!(res.reason.as_deref(), Some("the page changed while signing in"));
         assert_eq!(eval(&pool, "t1", "sessionStorage.blur || ''").await, "");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
         Ok(())
     }
     .await;

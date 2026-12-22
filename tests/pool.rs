@@ -746,3 +746,26 @@ async fn lagged_watcher_keeps_filled_masked() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn screenshot_waits_for_tab_lock() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-shotlock", &format!("{base}/a")).await?;
+        let lock = pool.lock_tab("t1").await?;
+        let held = tokio::time::timeout(Duration::from_millis(300), pool.screenshot("t1")).await;
+        assert!(held.is_err(), "screenshot ran while the tab was locked (e.g. mid-login)");
+        drop(lock);
+        let png = tokio::time::timeout(Duration::from_secs(10), pool.screenshot("t1")).await??;
+        assert_eq!(&png[1..4], b"PNG");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

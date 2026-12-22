@@ -385,6 +385,53 @@ async fn still_focused(h: &TabHandle, ctx: i64, node: i64) -> bool {
     r.unwrap_or(false)
 }
 
+/// Fields Valet typed into in one document that no submit has visibly
+/// taken yet. Cleared from the page when a call ends without signing in.
+#[derive(Default)]
+struct Unsent {
+    loader: String,
+    nodes: Vec<i64>,
+}
+
+/// Empty the fields in `u` (value, or text for contenteditable) and tell
+/// the page with an input event; only if the main frame still shows the
+/// document they were typed into. Best effort, from an isolated world.
+async fn clear_unsent(h: &TabHandle, u: &Unsent) {
+    if u.nodes.is_empty() {
+        return;
+    }
+    let Ok(now) = main_frame(h).await else { return };
+    if now.loader != u.loader {
+        return;
+    }
+    let Ok(ctx) = isolated_world(h, &now.id).await else { return };
+    let s = Some(h.session.as_str());
+    for node in &u.nodes {
+        let Ok(o) = h
+            .cdp
+            .call(s, "DOM.resolveNode", json!({ "backendNodeId": node, "executionContextId": ctx, "objectGroup": GROUP }))
+            .await
+        else {
+            continue;
+        };
+        let Some(id) = o["object"]["objectId"].as_str() else { continue };
+        let _ = h
+            .cdp
+            .call(
+                s,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": id,
+                    "functionDeclaration": "function() { if (this.isContentEditable) this.textContent = ''; \
+                        else if ('value' in this) this.value = ''; \
+                        this.dispatchEvent(new Event('input', { bubbles: true })); }",
+                }),
+            )
+            .await;
+    }
+    let _ = h.cdp.call(s, "Runtime.releaseObjectGroup", json!({ "objectGroup": GROUP })).await;
+}
+
 /// Per-call secrets; dropped (and wiped) when the call ends.
 #[derive(Default)]
 struct Held {
@@ -519,9 +566,14 @@ impl Login {
         }
 
         let mut held = Held::default();
-        let r = self.steps(pool, tab, h, &item, &host, &mut held, &mut out).await;
+        let mut unsent = Unsent::default();
+        let r = self.steps(pool, tab, h, &item, &host, &mut held, &mut unsent, &mut out).await;
         // Secrets are wiped as `held` drops; the result never holds one.
         drop(held);
+        // Not signed in: take back anything typed that wasn't submitted.
+        if r.is_err() || out.status != LoginStatus::LoggedIn {
+            clear_unsent(h, &unsent).await;
+        }
         r.map(|()| out)
     }
 
@@ -534,6 +586,7 @@ impl Login {
         item: &OpItem,
         host: &str,
         held: &mut Held,
+        unsent: &mut Unsent,
         out: &mut LoginResult,
     ) -> Result<()> {
         let lb = self.loopback_http;
@@ -586,6 +639,11 @@ impl Login {
                 continue;
             }
             let fields = f.fillable();
+            // The page moved on from the last submit: what was typed then
+            // was taken by the page.
+            if last.as_ref().is_some_and(|(lo, u, lf)| *lo != fr.loader || *u != fr.url || *lf != fields) {
+                *unsent = Unsent::default();
+            }
             if !on_host {
                 // Signed in only on a positive signal: no sign-in field and
                 // a heading that reads neither as an error nor as a prompt.
@@ -719,6 +777,10 @@ impl Login {
                     return Ok(());
                 };
                 typed.push(*k);
+                if unsent.loader != fr.loader {
+                    *unsent = Unsent { loader: fr.loader.clone(), nodes: Vec::new() };
+                }
+                unsent.nodes.push(*node);
                 if actions::type_text(pool, tab, h, *node, secret.expose(), true, true).await.is_err() {
                     // The error text is dropped: it must never carry a secret.
                     if h.cdp.closed() {
