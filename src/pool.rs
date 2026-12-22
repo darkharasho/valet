@@ -63,6 +63,8 @@ struct Tab {
     refs_url: String,
     /// Never reset for the tab's lifetime, so a ref is never reused.
     next_ref: u64,
+    /// Test hook: ignore navigation events (simulates a late watcher).
+    watcher_paused: bool,
     /// loaderId of the main-frame document the current refs belong to.
     doc_loader: String,
     /// backendDOMNodeId -> stable ref, for the current document only.
@@ -334,7 +336,9 @@ impl BrowserPool {
                 };
                 let Some(state) = weak.upgrade() else { break };
                 let mut inner = state.inner.lock().unwrap();
-                if let Some(tab) = inner.tabs.get_mut(&tab_id) {
+                if let Some(tab) = inner.tabs.get_mut(&tab_id)
+                    && !tab.watcher_paused
+                {
                     match loader {
                         // Every cross-document commit (reload, same-URL
                         // navigation) invalidates refs, unless the current
@@ -357,6 +361,7 @@ impl BrowserPool {
                 refs: HashMap::new(),
                 refs_url: String::new(),
                 next_ref: 0,
+                watcher_paused: false,
                 doc_loader: String::new(),
                 doc_refs: HashMap::new(),
                 last_text: String::new(),
@@ -535,6 +540,15 @@ impl BrowserPool {
         }
         self.reset_doc(id);
         crate::settle::wait(&h.cdp, &h.session, self.settle_max).await
+    }
+
+    /// Test hook: stop the tab's watcher from invalidating refs, as if it
+    /// were late, so `verify_document` is the only guard.
+    #[doc(hidden)]
+    pub fn pause_watcher(&self, tab: &str, paused: bool) {
+        if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            t.watcher_paused = paused;
+        }
     }
 
     /// loaderId of the tab's main-frame document.

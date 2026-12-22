@@ -88,7 +88,9 @@ async fn click_point(h: &TabHandle, node: i64) -> Result<(f64, f64)> {
         let r = call_on(
             h,
             &obj,
-            "function(x, y) { const h = document.elementFromPoint(x, y); \
+            "function(x, y) { const root = this.getRootNode(); \
+             let h = (root.elementFromPoint ? root : document).elementFromPoint(x, y); \
+             if (!h) h = document.elementFromPoint(x, y); \
              if (!h) return 'nothing (outside the viewport)'; \
              if (this.contains(h) || h.closest('label')?.control === this) return ''; \
              let d = h.tagName.toLowerCase(); if (h.id) d += '#' + h.id; \
@@ -138,11 +140,12 @@ async fn call_on(h: &TabHandle, object: &str, func: &str, args: Vec<Value>) -> R
     Ok(r["result"]["value"].clone())
 }
 
-async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) -> Result<()> {
+async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action: Action, value: Option<&str>) -> Result<()> {
     let s = Some(h.session.as_str());
     match action {
         Action::Click => {
             let (x, y) = click_point(h, node).await?;
+            pool.verify_document(tab, h).await?;
             mouse(h, "mouseMoved", x, y, json!({})).await?;
             let b = json!({ "button": "left", "clickCount": 1 });
             mouse(h, "mousePressed", x, y, b.clone()).await?;
@@ -150,6 +153,7 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
         }
         Action::Type => {
             let v = value.ok_or_else(|| anyhow!("bad_request: type needs value"))?;
+            pool.verify_document(tab, h).await?;
             h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
             let obj = resolve(h, node).await?;
             call_on(
@@ -163,6 +167,7 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
         Action::Select => {
             let v = value.ok_or_else(|| anyhow!("bad_request: select needs value"))?;
             let obj = resolve(h, node).await?;
+            pool.verify_document(tab, h).await?;
             let found = call_on(
                 h,
                 &obj,
@@ -185,6 +190,7 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
                 Some(o) => bail!("bad_request: scroll value must be up or down, got \"{o}\""),
                 None => return Ok(()),
             };
+            pool.verify_document(tab, h).await?;
             mouse(h, "mouseWheel", x, y, json!({ "deltaX": 0, "deltaY": dy })).await?;
         }
         Action::Upload => {
@@ -192,6 +198,7 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
             if !std::path::Path::new(v).is_file() {
                 bail!("bad_request: no such file: {v}");
             }
+            pool.verify_document(tab, h).await?;
             h.cdp.call(s, "DOM.setFileInputFiles", json!({ "files": [v], "backendNodeId": node })).await.map_err(node_err)?;
         }
     }
@@ -239,7 +246,7 @@ pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: 
         // Subscribed before acting; a dialog blocks the click that opened it.
         let handler = spawn_dialog_handler(h.cdp.clone(), h.session.clone(), dialog.clone());
         let out = async {
-            perform(&h, node, action, value).await?;
+            perform(pool, tab, &h, node, action, value).await?;
             crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
             let snap = pool.snapshot(tab).await?;
             let v = h

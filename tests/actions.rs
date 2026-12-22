@@ -250,6 +250,8 @@ async fn act_after_js_navigation_is_stale() {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
         let link = find_ref(&s.text, "link \"Docs\"");
+        // A late watcher: refs stay in the map after the page navigates.
+        pool.pause_watcher("t1", true);
         let h = pool.tab_handle("t1").await?;
         let ev = |e: &str| serde_json::json!({"expression": e, "returnByValue": true});
         h.cdp.call(Some(&h.session), "Runtime.evaluate", ev("setTimeout(()=>location.href='/b',0)")).await?;
@@ -260,9 +262,36 @@ async fn act_after_js_navigation_is_stale() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        // No snapshot in between: the old ref must not reach the new page.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // The map still resolves the ref; only the loaderId check can stop it.
+        assert!(pool.lookup_ref("t1", &link).is_ok());
         let e = act(&pool, "t1", &link, Action::Click, None).await.unwrap_err();
         assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn click_inside_shadow_root() {
+    let (base, pool, p) = setup!(
+        "act-shadow",
+        vec![(
+            "/a",
+            "<html><body><h1 id=\"r\">none</h1><div id=\"host\"></div><script>\
+             const s = document.getElementById('host').attachShadow({mode:'open'});\
+             s.innerHTML = '<button id=\"b\">Shadow</button>';\
+             s.getElementById('b').addEventListener('click', () => { document.getElementById('r').textContent = 'shadow-clicked'; });\
+             </script></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Shadow\""), Action::Click, None).await?;
+        assert!(res.diff.contains("shadow-clicked"), "{}", res.diff);
         Ok(())
     }
     .await;
