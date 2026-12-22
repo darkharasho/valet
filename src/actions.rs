@@ -60,6 +60,54 @@ async fn centre(h: &TabHandle, node: i64) -> Result<(f64, f64)> {
     Ok(((q[0] + q[2] + q[4] + q[6]) / 4.0, (q[1] + q[3] + q[5] + q[7]) / 4.0))
 }
 
+/// A point that really hits the element: the centre of the first content
+/// quad (wrapped inline links have several) whose topmost element is the
+/// target or inside it. Fails if something else covers it.
+async fn click_point(h: &TabHandle, node: i64) -> Result<(f64, f64)> {
+    let s = Some(h.session.as_str());
+    h.cdp.call(s, "DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": node })).await.map_err(node_err)?;
+    let q = h.cdp.call(s, "DOM.getContentQuads", json!({ "backendNodeId": node })).await.map_err(node_err)?;
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for quad in q["quads"].as_array().into_iter().flatten() {
+        let v: Vec<f64> = quad.as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        if v.len() < 8 {
+            continue;
+        }
+        let w = (v[2] - v[0]).abs().max((v[4] - v[6]).abs());
+        let ht = (v[5] - v[1]).abs().max((v[7] - v[3]).abs());
+        if w > 0.0 && ht > 0.0 {
+            points.push(((v[0] + v[2] + v[4] + v[6]) / 4.0, (v[1] + v[3] + v[5] + v[7]) / 4.0));
+        }
+    }
+    if points.is_empty() {
+        points.push(centre(h, node).await?);
+    }
+    let obj = resolve(h, node).await?;
+    let mut covered = String::new();
+    for (x, y) in points {
+        let r = call_on(
+            h,
+            &obj,
+            "function(x, y) { const h = document.elementFromPoint(x, y); \
+             if (!h) return 'nothing (outside the viewport)'; \
+             if (this.contains(h) || h.closest('label')?.control === this) return ''; \
+             let d = h.tagName.toLowerCase(); if (h.id) d += '#' + h.id; \
+             const c = typeof h.className === 'string' ? h.className.trim().split(/\\s+/)[0] : ''; \
+             if (c) d += '.' + c; return d; }",
+            vec![json!(x), json!(y)],
+        )
+        .await?;
+        let d = r.as_str().unwrap_or_default();
+        if d.is_empty() {
+            return Ok((x, y));
+        }
+        if covered.is_empty() {
+            covered = d.to_owned();
+        }
+    }
+    bail!("bad_request: element is covered by {covered}")
+}
+
 async fn mouse(h: &TabHandle, kind: &str, x: f64, y: f64, extra: Value) -> Result<()> {
     let mut p = json!({ "type": kind, "x": x, "y": y });
     if let (Some(p), Some(e)) = (p.as_object_mut(), extra.as_object()) {
@@ -94,7 +142,7 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
     let s = Some(h.session.as_str());
     match action {
         Action::Click => {
-            let (x, y) = centre(h, node).await?;
+            let (x, y) = click_point(h, node).await?;
             mouse(h, "mouseMoved", x, y, json!({})).await?;
             let b = json!({ "button": "left", "clickCount": 1 });
             mouse(h, "mousePressed", x, y, b.clone()).await?;
@@ -104,7 +152,12 @@ async fn perform(h: &TabHandle, node: i64, action: Action, value: Option<&str>) 
             let v = value.ok_or_else(|| anyhow!("bad_request: type needs value"))?;
             h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
             let obj = resolve(h, node).await?;
-            call_on(h, &obj, "function() { this.select?.(); }", vec![]).await?;
+            call_on(
+                h,
+                &obj,
+                "function() { if (this.isContentEditable) document.getSelection().selectAllChildren(this); else this.select?.(); }",
+                vec![],
+            ).await?;
             h.cdp.call(s, "Input.insertText", json!({ "text": v })).await?;
         }
         Action::Select => {
@@ -175,6 +228,7 @@ fn spawn_dialog_handler(cdp: Arc<Cdp>, session: String, out: Arc<Mutex<Option<Di
 pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: Option<&str>) -> Result<ActResult> {
     let h = pool.tab_handle(tab).await?;
     let node = pool.lookup_ref(tab, r)?;
+    pool.verify_document(tab, &h).await?;
     if action == Action::Type && value.is_none() {
         bail!("bad_request: type needs value");
     }

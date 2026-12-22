@@ -63,12 +63,24 @@ struct Tab {
     refs_url: String,
     /// Never reset for the tab's lifetime, so a ref is never reused.
     next_ref: u64,
+    /// loaderId of the main-frame document the current refs belong to.
+    doc_loader: String,
     /// backendDOMNodeId -> stable ref, for the current document only.
     doc_refs: HashMap<i64, String>,
     /// Text of the tab's latest snapshot (what the agent last saw).
     last_text: String,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
+}
+
+impl Tab {
+    /// Forget every ref; the counter is kept so names are never reissued.
+    fn invalidate(&mut self) {
+        self.refs.clear();
+        self.refs_url.clear();
+        self.doc_refs.clear();
+        self.doc_loader.clear();
+    }
 }
 
 impl Drop for Tab {
@@ -292,30 +304,46 @@ impl BrowserPool {
             loop {
                 let ev = match rx.recv().await {
                     Ok(ev) => ev,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Events were lost: a navigation may be among them.
+                        let Some(state) = weak.upgrade() else { break };
+                        if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
+                            tab.invalidate();
+                        }
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 if ev.session.as_deref() != Some(sess.as_str()) {
                     continue;
                 }
-                let url = match ev.method.as_str() {
+                // `Some(loader)`: a new document committed. `None` with a url:
+                // same-document change.
+                let (loader, url) = match ev.method.as_str() {
                     "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
                         main = ev.params["frame"]["id"].as_str().unwrap_or_default().to_owned();
-                        ev.params["frame"]["url"].as_str().unwrap_or_default().to_owned()
+                        (
+                            Some(ev.params["frame"]["loaderId"].as_str().unwrap_or_default().to_owned()),
+                            String::new(),
+                        )
                     }
                     "Page.navigatedWithinDocument" if ev.params["frameId"].as_str() == Some(main.as_str()) => {
-                        ev.params["url"].as_str().unwrap_or_default().to_owned()
+                        (None, ev.params["url"].as_str().unwrap_or_default().to_owned())
                     }
                     _ => continue,
                 };
                 let Some(state) = weak.upgrade() else { break };
                 let mut inner = state.inner.lock().unwrap();
-                if let Some(tab) = inner.tabs.get_mut(&tab_id)
-                    && tab.refs_url != url
-                {
-                    tab.refs.clear();
-                    tab.refs_url.clear();
-                    tab.doc_refs.clear();
+                if let Some(tab) = inner.tabs.get_mut(&tab_id) {
+                    match loader {
+                        // Every cross-document commit (reload, same-URL
+                        // navigation) invalidates refs, unless the current
+                        // snapshot was already taken of this very document.
+                        Some(l) if tab.doc_loader != l => tab.invalidate(),
+                        Some(_) => {}
+                        None if tab.refs_url != url => tab.invalidate(),
+                        None => {}
+                    }
                 }
             }
         });
@@ -329,6 +357,7 @@ impl BrowserPool {
                 refs: HashMap::new(),
                 refs_url: String::new(),
                 next_ref: 0,
+                doc_loader: String::new(),
                 doc_refs: HashMap::new(),
                 last_text: String::new(),
                 watcher,
@@ -389,16 +418,18 @@ impl BrowserPool {
     /// ref counter is kept so old refs are never reissued.
     fn reset_doc(&self, tab: &str) {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
-            t.refs.clear();
-            t.refs_url.clear();
-            t.doc_refs.clear();
+            t.invalidate();
         }
     }
 
     /// Give the snapshot's refs their stable names (see `stabilize`), record
     /// them as the tab's valid refs and remember the text.
-    fn commit_snapshot(&self, tab: &str, snap: &mut Snapshot, url: String) {
+    fn commit_snapshot(&self, tab: &str, snap: &mut Snapshot, url: String, loader: String) {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            if t.doc_loader != loader {
+                t.doc_refs.clear();
+            }
+            t.doc_loader = loader;
             stabilize(t, snap);
             t.refs = snap.refs.clone();
             t.refs_url = url;
@@ -506,12 +537,31 @@ impl BrowserPool {
         crate::settle::wait(&h.cdp, &h.session, self.settle_max).await
     }
 
+    /// loaderId of the tab's main-frame document.
+    async fn main_loader(h: &TabHandle) -> Result<String> {
+        let t = h.cdp.call(Some(&h.session), "Page.getFrameTree", json!({})).await?;
+        Ok(t["frameTree"]["frame"]["loaderId"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Fail with `stale_ref:` unless the page is still the document the
+    /// tab's refs were taken from.
+    #[doc(hidden)]
+    pub async fn verify_document(&self, tab: &str, h: &TabHandle) -> Result<()> {
+        let now = Self::main_loader(h).await?;
+        let ok = self.state.inner.lock().unwrap().tabs.get(tab).is_some_and(|t| !now.is_empty() && t.doc_loader == now);
+        if !ok {
+            bail!("stale_ref: the page changed since the last snapshot; take a new snapshot");
+        }
+        Ok(())
+    }
+
     async fn take_snapshot(&self, id: &str, h: &TabHandle) -> Result<Snapshot> {
+        let loader = Self::main_loader(h).await?;
         let tree = h.cdp.call(Some(&h.session), "Accessibility.getFullAXTree", json!({})).await?;
         let nodes: Vec<Value> = tree["nodes"].as_array().cloned().unwrap_or_default();
         let url = Self::eval_str(h, "location.href").await?;
         let mut snap = snapshot::from_ax_tree(&nodes, &origin_of(&url), snapshot::DEFAULT_MAX_LINES);
-        self.commit_snapshot(id, &mut snap, url);
+        self.commit_snapshot(id, &mut snap, url, loader);
         Ok(snap)
     }
 

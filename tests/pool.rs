@@ -350,3 +350,35 @@ async fn refs_not_reused_across_documents() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn same_url_reload_invalidates_refs() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-reload", &format!("{base}/a")).await?;
+        let a = pool.snapshot("t1").await?;
+        let h = pool.tab_handle("t1").await?;
+        h.cdp
+            .call(Some(&h.session), "Runtime.evaluate", json!({"expression": "location.reload()"}))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        for r in a.refs.keys() {
+            let e = pool.lookup_ref("t1", r).unwrap_err();
+            assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        }
+        let b = pool.snapshot("t1").await?;
+        assert!(!b.refs.is_empty());
+        for r in b.refs.keys() {
+            assert!(!a.refs.contains_key(r), "{r} reused");
+        }
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

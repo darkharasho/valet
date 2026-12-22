@@ -189,3 +189,83 @@ async fn upload_and_scroll() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn covered_click_fails() {
+    let (base, pool, p) = setup!(
+        "act-covered",
+        vec![(
+            "/a",
+            "<html><body><h1 id=\"r\">none</h1><button onclick=\"document.getElementById('r').textContent='clicked'\">Go</button>\
+             <div id=\"ov\" class=\"shade\" style=\"position:fixed;inset:0;background:#0001\"></div></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let e = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request: element is covered by div#ov"), "{e}");
+        let s2 = pool.snapshot("t1").await?;
+        assert!(s2.text.contains("heading \"none\""), "{}", s2.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn type_replaces_contenteditable() {
+    let (base, pool, p) = setup!(
+        "act-editable",
+        vec![("/a", "<html><body><div id=\"c\" contenteditable=\"true\" role=\"textbox\" aria-label=\"Ed\">old</div></body></html>".into())]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        act(&pool, "t1", &find_ref(&s.text, "textbox \"Ed\""), Action::Type, Some("new")).await?;
+        let h = pool.tab_handle("t1").await?;
+        let v = h
+            .cdp
+            .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({"expression":"document.getElementById('c').textContent","returnByValue":true}))
+            .await?;
+        assert_eq!(v["result"]["value"], "new");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn act_after_js_navigation_is_stale() {
+    let (base, pool, p) = setup!(
+        "act-jsnav",
+        vec![
+            ("/a", "<html><body><a href=\"/b\">Docs</a></body></html>".into()),
+            ("/b", "<html><body><a href=\"/a\">Back</a></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let link = find_ref(&s.text, "link \"Docs\"");
+        let h = pool.tab_handle("t1").await?;
+        let ev = |e: &str| serde_json::json!({"expression": e, "returnByValue": true});
+        h.cdp.call(Some(&h.session), "Runtime.evaluate", ev("setTimeout(()=>location.href='/b',0)")).await?;
+        for _ in 0..50 {
+            let v = h.cdp.call(Some(&h.session), "Runtime.evaluate", ev("location.pathname")).await?;
+            if v["result"]["value"] == "/b" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // No snapshot in between: the old ref must not reach the new page.
+        let e = act(&pool, "t1", &link, Action::Click, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
