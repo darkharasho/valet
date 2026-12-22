@@ -96,6 +96,80 @@ fn pages() -> Vec<(&'static str, String)> {
             ),
         ),
         (
+            "/id",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('id');location.href='/pw'}</script>",
+            ),
+        ),
+        (
+            "/pw",
+            page(
+                "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('pw2');location.href='/id'}</script>",
+            ),
+        ),
+        (
+            "/slow",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('slow');setTimeout(()=>location.href='/home',1500)}</script>",
+            ),
+        ),
+        (
+            "/stuck",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('stuck')}</script>",
+            ),
+        ),
+        (
+            "/pwc",
+            page(
+                "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();location.href='/challenge'}</script>",
+            ),
+        ),
+        ("/challenge", page("<h1>2-Step Verification</h1><p>Open the app on your phone.</p>")),
+        (
+            "/pwx",
+            page(
+                "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('pwx');location.href='/toomany'}</script>",
+            ),
+        ),
+        ("/toomany", page("<h1>Too many attempts</h1><a href=\"/help\">Get help</a>")),
+        (
+            "/news",
+            page(
+                "<h1>Dashboard</h1><form id=f><input type=email name=news placeholder=\"Your email\" aria-label=Newsletter>\
+                 <button type=submit>Subscribe</button></form>\
+                 <input name=postal_code inputmode=numeric maxlength=6 aria-label=\"Postal code\">",
+            ),
+        ),
+        (
+            "/typehop",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email \
+                 oninput=\"location.href='http://localhost:'+location.port+'/one';const t=Date.now();while(Date.now()-t<500);\">\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>",
+            ),
+        ),
+        (
+            "/blur",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password oninput=\"this.blur()\"><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('blur');location.href='/home'}</script>",
+            ),
+        ),
+        (
             "/hop",
             page(
                 "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
@@ -436,6 +510,164 @@ async fn enter_ignored_clicks_submit() {
         assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
         assert_eq!(steps(&res), ["username", "password"]);
         assert_eq!(eval(&pool, "t1", "sessionStorage.clk").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn identifier_bounce_types_password_once() {
+    let (base, pool, p) = setup!("login-bounce");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/id")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert!(reason.contains("rejected"), "{reason}");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pw2").await, "1");
+        let res = login.login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(reason.contains("was rejected at"), "{reason}");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pw2").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn slow_submit_is_not_rejection() {
+    let (base, pool, p) = setup!("login-slow");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/slow")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["username", "password"]);
+        assert_eq!(eval(&pool, "t1", "sessionStorage.slow").await, "1");
+        assert!(!login.reset("Test site"), "slow submit put the item on cooldown");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn unresponsive_page_is_not_rejection() {
+    let (base, pool, p) = setup!("login-stuck");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/stuck")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("the sign-in page didn't respond"));
+        assert_eq!(eval(&pool, "t1", "sessionStorage.stuck").await, "1");
+        assert!(!login.reset("Test site"), "no evidence of rejection, but cooled down");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn challenge_page_needs_human() {
+    let (base, pool, p) = setup!("login-challenge");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/pwc")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("2-Step Verification"));
+        assert_eq!(eval(&pool, "t1", "location.pathname").await, "/challenge");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn error_page_after_password_cools_down() {
+    let (base, pool, p) = setup!("login-toomany");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/pwx")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("Too many attempts"));
+        let res = login.login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(reason.contains("Test site was rejected at "), "{reason}");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pwx").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn signed_in_page_with_other_inputs_is_left_alone() {
+    let (base, pool, p) = setup!("login-news");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/news")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert!(res.steps.is_empty());
+        assert_eq!(res.reason.as_deref(), Some("no sign-in form on this page"));
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=news]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=postal_code]').value").await, "");
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn host_checked_before_each_field() {
+    let (base, pool, p) = setup!("login-typehop");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/typehop")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(reason, "page left 127.0.0.1");
+        assert_eq!(steps(&res), ["username"]);
+        assert_eq!(eval(&pool, "t1", "location.hostname").await, "localhost");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=email]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pw || ''").await, "");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn focus_lost_before_enter_needs_human() {
+    let (base, pool, p) = setup!("login-blur");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/blur")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("the page changed while signing in"));
+        assert_eq!(eval(&pool, "t1", "sessionStorage.blur || ''").await, "");
         Ok(())
     }
     .await;

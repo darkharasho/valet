@@ -35,6 +35,25 @@ const REASON_MAX: usize = 120;
 /// A main heading containing one of these (case-insensitive) is an error.
 const ERROR_WORDS: [&str; 10] =
     ["couldn't", "can't", "wrong", "incorrect", "try again", "too many", "unusual", "verify", "blocked", "denied"];
+/// A main heading containing one of these (case-insensitive) is a
+/// challenge or a prompt still in progress, not a signed-in page.
+const PENDING_WORDS: [&str; 11] = [
+    "verification",
+    "2-step",
+    "two-step",
+    "check your",
+    "approve",
+    "confirm",
+    "passkey",
+    "security key",
+    "sign in",
+    "signing in",
+    "robot",
+];
+/// How long a submitted page that still shows the same fields may take
+/// to respond before Valet gives up (without calling it a rejection).
+const RESPOND_MAX: Duration = Duration::from_secs(10);
+const NO_RESPONSE: &str = "the sign-in page didn't respond";
 const CHANGED: &str = "the page changed while signing in";
 const WORLD: &str = "valet-login";
 const GROUP: &str = "valet-login";
@@ -95,6 +114,8 @@ struct Fields {
     /// Visible password fields in the sign-in form (more than one: not a
     /// sign-in form, e.g. "new password / confirm").
     passwords: i64,
+    /// Chosen fields whose value is empty (a filled field cleared = rejected).
+    empties: i64,
     heading: String,
 }
 
@@ -132,9 +153,18 @@ fn host_path(url: &str) -> String {
     }
 }
 
-fn is_error_heading(heading: &str) -> bool {
+fn heading_has(heading: &str, words: &[&str]) -> bool {
     let h = heading.to_lowercase().replace('\u{2019}', "'");
-    ERROR_WORDS.iter().any(|w| h.contains(w))
+    words.iter().any(|w| h.contains(w))
+}
+
+fn is_error_heading(heading: &str) -> bool {
+    heading_has(heading, &ERROR_WORDS)
+}
+
+/// The page is waiting on something only the owner can do.
+fn is_pending_heading(heading: &str) -> bool {
+    heading_has(heading, &PENDING_WORDS)
 }
 
 /// Page-side field detection, run in an isolated world so page script
@@ -178,7 +208,8 @@ const DETECT_JS: &str = r#"(() => {
     const h = hint(el);
     const numeric = ['numeric', 'decimal'].includes((el.inputMode || '').toLowerCase()) ||
       t === 'tel' || t === 'number' || (el.maxLength > 0 && el.maxLength <= 10) || /\d|0-9/.test(el.pattern || '');
-    if (t !== 'email' && numeric && /code|otp|2fa|totp|one.?time/.test(h)) return 'otp';
+    if (t !== 'email' && numeric && /code|otp|2fa|totp|one.?time/.test(h) &&
+      !/postal|zip|promo|coupon|gift|discount|referral|voucher/.test(h)) return 'otp';
     if (ac.includes('username') || ac.includes('email') || t === 'email') return 'username';
     if (t === 'text' && /user|e-?mail|login|identifier/.test(h)) return 'username';
     return null;
@@ -192,7 +223,8 @@ const DETECT_JS: &str = r#"(() => {
   const anchor = found.password[0] || found.otp[0];
   const form = anchor ? anchor.form : null;
   const pick = list => form ? (list.find(e => e.form === form) || null) : (list[0] || null);
-  const username = pick(found.username), password = pick(found.password), otp = pick(found.otp);
+  let username = pick(found.username);
+  const password = pick(found.password), otp = pick(found.otp);
   const last = otp || password || username;
   let submit = null;
   if (last) {
@@ -206,6 +238,17 @@ const DETECT_JS: &str = r#"(() => {
         shown(b) && words.test(b.textContent || b.value || b.getAttribute('aria-label') || '')) || null;
     }
   }
+  // A username-only page is a sign-in form only if the field says so
+  // (autocomplete) or its submit control reads like signing in.
+  if (username && !password && !otp) {
+    const ac = (username.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    const label = submit ? (submit.textContent || submit.value || submit.getAttribute('aria-label') || '') : '';
+    if (!ac.includes('username') && !ac.includes('webauthn') &&
+        !/sign[ -]?in|log ?in|next|continue/i.test(label)) {
+      username = null;
+      submit = null;
+    }
+  }
   const vis = e => !e.checkVisibility || e.checkVisibility({ checkVisibilityCSS: true });
   let heading = '';
   for (const sel of ['h1,[role=heading][aria-level="1"]', 'h2,[role=heading][aria-level="2"]', '[role=heading],h3']) {
@@ -216,6 +259,7 @@ const DETECT_JS: &str = r#"(() => {
   return {
     username, password, otp, submit,
     passwords: found.password.filter(e => !form || e.form === form).length,
+    empties: [username, password, otp].filter(e => e && e.value === '').length,
     heading: heading.replace(/\s+/g, ' ').trim().slice(0, 400),
   };
 })()"#;
@@ -275,6 +319,7 @@ async fn detect(h: &TabHandle, ctx: i64) -> Result<Fields> {
             let name = p["name"].as_str().unwrap_or_default();
             match name {
                 "passwords" => f.passwords = v["value"].as_i64().unwrap_or(0),
+                "empties" => f.empties = v["value"].as_i64().unwrap_or(0),
                 "heading" => f.heading = v["value"].as_str().unwrap_or_default().to_owned(),
                 "username" | "password" | "otp" | "submit" => {
                     let Some(oid) = v["objectId"].as_str() else { continue };
@@ -296,6 +341,36 @@ async fn detect(h: &TabHandle, ctx: i64) -> Result<Fields> {
     .await;
     let _ = h.cdp.call(Some(&h.session), "Runtime.releaseObjectGroup", json!({ "objectGroup": GROUP })).await;
     res
+}
+
+/// True when `node` is the focused element of the top frame (checked in
+/// the isolated world).
+async fn still_focused(h: &TabHandle, ctx: i64, node: i64) -> bool {
+    let s = Some(h.session.as_str());
+    let r: Result<bool> = async {
+        let o = h
+            .cdp
+            .call(s, "DOM.resolveNode", json!({ "backendNodeId": node, "executionContextId": ctx, "objectGroup": GROUP }))
+            .await?;
+        let id = o["object"]["objectId"].as_str().ok_or_else(|| anyhow!("internal: node gone"))?;
+        let v = h
+            .cdp
+            .call(
+                s,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": id,
+                    "functionDeclaration": "function() { const w = this.ownerDocument.defaultView; \
+                        return !!w && w === w.top && this.isConnected && this.getRootNode().activeElement === this; }",
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        Ok(v["result"]["value"] == json!(true))
+    }
+    .await;
+    let _ = h.cdp.call(s, "Runtime.releaseObjectGroup", json!({ "objectGroup": GROUP })).await;
+    r.unwrap_or(false)
 }
 
 /// Per-call secrets; dropped (and wiped) when the call ends.
@@ -346,11 +421,16 @@ pub struct Login {
     loopback_http: bool,
 }
 
+/// Document loader, URL and fields of the last submit.
+type LastSubmit = (String, String, Vec<(Kind, i64)>);
+
 /// What a step's submit did.
 enum Submitted {
     Ok,
     /// Enter changed nothing and there is no submit button to click.
     NoSubmit,
+    /// The last filled field lost focus before Enter.
+    FocusLost,
 }
 
 impl Login {
@@ -447,14 +527,27 @@ impl Login {
         let lb = self.loopback_http;
         let left = format!("page left {host}");
         let mut filled_at: Vec<String> = Vec::new();
-        let mut submitted: Vec<Kind> = Vec::new();
+        // Every kind typed during this call: asking for any of them again
+        // is a rejection (nothing is ever typed twice in one call).
+        let mut typed: Vec<Kind> = Vec::new();
+        // The last secret kind (password / code) submitted in this call.
+        let mut secret_sent: Option<Kind> = None;
+        // Document, URL and fields of the last submit.
+        let mut last: Option<LastSubmit> = None;
         let mut step = 0;
         let mut restarts = 0;
         let human = |out: &mut LoginResult, reason: String| {
             out.status = LoginStatus::NeedsHuman;
             out.reason = Some(reason);
         };
-        while step < MAX_STEPS {
+        let reject = |out: &mut LoginResult, reason: String, secret_sent: Option<Kind>| {
+            if secret_sent.is_some() {
+                self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).reject(&item.title);
+            }
+            out.status = LoginStatus::NeedsHuman;
+            out.reason = Some(reason);
+        };
+        'step: while step < MAX_STEPS {
             // 1. Commit a snapshot so refs/loader are current, then check
             //    the host and find the fields of one document.
             pool.snapshot_raw(tab).await?;
@@ -477,17 +570,67 @@ impl Login {
                 continue;
             }
             let fields = f.fillable();
+            let rejected_word = |asked: Kind| match (asked, secret_sent) {
+                (Kind::Username, Some(s)) => s.word(),
+                (k, _) => k.word(),
+            };
+
+            // Same document, same URL, same fields as the last submit: the
+            // page may still be working. A rejection needs evidence (a
+            // filled field cleared, an error heading, or a real change);
+            // otherwise wait, then give up without a cooldown.
+            if let Some((l_loader, l_url, l_fields)) = &last
+                && *l_loader == fr.loader
+                && *l_url == fr.url
+                && *l_fields == fields
+            {
+                let started = Instant::now();
+                let mut g = f;
+                loop {
+                    if g.empties > 0 || is_error_heading(&g.heading) {
+                        let asked = g.fillable().last().map(|(k, _)| *k).unwrap_or(Kind::Password);
+                        reject(out, format!("sign-in rejected the {}", rejected_word(asked)), secret_sent);
+                        return Ok(());
+                    }
+                    if started.elapsed() >= RESPOND_MAX {
+                        human(out, NO_RESPONSE.into());
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let now = main_frame(h).await?;
+                    if now.loader != fr.loader || now.url != fr.url {
+                        crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
+                        continue 'step;
+                    }
+                    g = match detect(h, ctx).await {
+                        Ok(g) => g,
+                        Err(_) => continue 'step,
+                    };
+                    if g.fillable() != *l_fields {
+                        continue 'step;
+                    }
+                }
+            }
 
             // 3. Nothing to fill.
             if fields.is_empty() {
                 if step == 0 {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = Some("no sign-in form on this page".into());
-                } else if !filled_at.contains(&host_path(&fr.url)) && !is_error_heading(&f.heading) {
+                    return Ok(());
+                }
+                let error = is_error_heading(&f.heading);
+                if !filled_at.contains(&host_path(&fr.url)) && !error && !is_pending_heading(&f.heading) {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = None;
+                    return Ok(());
+                }
+                let reason = reason_from(&f.heading, held, "the page after signing in needs attention");
+                if error {
+                    // An error page right after a password or code: rejected.
+                    reject(out, reason, secret_sent);
                 } else {
-                    human(out, reason_from(&f.heading, held, "the page after signing in needs attention"));
+                    human(out, reason);
                 }
                 return Ok(());
             }
@@ -495,15 +638,10 @@ impl Login {
                 human(out, "the page asks for more than one password".into());
                 return Ok(());
             }
-            // Asked again for what was just submitted: rejected.
-            for k in [Kind::Password, Kind::Otp, Kind::Username] {
-                if submitted.contains(&k) && fields.iter().any(|(fk, _)| *fk == k) {
-                    if k != Kind::Username {
-                        self.cooldowns.lock().unwrap_or_else(|p| p.into_inner()).reject(&item.title);
-                    }
-                    human(out, format!("sign-in rejected the {}", k.word()));
-                    return Ok(());
-                }
+            // Asked again for anything already typed in this call: rejected.
+            if let Some((k, _)) = fields.iter().find(|(k, _)| typed.contains(k)) {
+                reject(out, format!("sign-in rejected the {}", rejected_word(*k)), secret_sent);
+                return Ok(());
             }
 
             // The item must have everything the page asks for, before
@@ -552,6 +690,7 @@ impl Login {
                     human(out, CHANGED.into());
                     return Ok(());
                 };
+                typed.push(*k);
                 if actions::type_text(pool, tab, h, *node, secret.expose(), true, true).await.is_err() {
                     // The error text is dropped: it must never carry a secret.
                     if h.cdp.closed() {
@@ -563,16 +702,24 @@ impl Login {
                 out.steps.push(k.step().to_owned());
             }
             filled_at.push(host_path(&fr.url));
-            submitted = fields.iter().map(|(k, _)| *k).collect();
+            if let Some((k, _)) = fields.iter().rev().find(|(k, _)| *k != Kind::Username) {
+                secret_sent = Some(*k);
+            }
 
             // 4b. Submit, 6. wait for the page.
-            match self.submit(pool, tab, h, item, &fr, ctx, &f).await? {
+            let last_node = fields.last().map(|(_, n)| *n).unwrap_or_default();
+            match self.submit(pool, tab, h, item, &fr, ctx, &f, last_node).await? {
                 Submitted::Ok => {}
                 Submitted::NoSubmit => {
                     human(out, "couldn't find how to submit the sign-in form".into());
                     return Ok(());
                 }
+                Submitted::FocusLost => {
+                    human(out, CHANGED.into());
+                    return Ok(());
+                }
             }
+            last = Some((fr.loader.clone(), fr.url.clone(), fields));
             step += 1;
         }
         human(out, format!("sign-in needs more than {MAX_STEPS} steps"));
@@ -592,8 +739,15 @@ impl Login {
         fr: &Frame,
         ctx: i64,
         f: &Fields,
+        last_node: i64,
     ) -> Result<Submitted> {
         let watching = eval_in(h, ctx, WATCH_JS, true).await.is_ok();
+        // Enter goes to whatever has focus: it must still be the last
+        // filled field, in the top frame of the same document.
+        let now = main_frame(h).await?;
+        if now.loader == fr.loader && !still_focused(h, ctx, last_node).await {
+            return Ok(Submitted::FocusLost);
+        }
         // A field may submit by itself (a code field auto-submits when
         // full): then the document is gone and Enter is not needed.
         if actions::press_enter(pool, tab, h).await.is_err() && h.cdp.closed() {
@@ -659,6 +813,15 @@ mod tests {
         assert!(is_error_heading("Verify it's you"));
         assert!(!is_error_heading("Welcome"));
         assert!(!is_error_heading("Check your phone"));
+    }
+
+    #[test]
+    fn pending_headings() {
+        assert!(is_pending_heading("2-Step Verification"));
+        assert!(is_pending_heading("Check your phone"));
+        assert!(is_pending_heading("Use your passkey"));
+        assert!(!is_pending_heading("Welcome"));
+        assert!(!is_pending_heading("Signed in as dev"));
     }
 
     #[test]
