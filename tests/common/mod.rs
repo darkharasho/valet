@@ -61,7 +61,11 @@ pub fn test_home() -> &'static Path {
     let d = HOME.get_or_init(|| {
         let d = tempfile::tempdir().unwrap();
         // SAFETY: set once, before any test reads it, via this OnceLock.
-        unsafe { std::env::set_var("VALET_HOME", d.path()) };
+        unsafe {
+            std::env::set_var("VALET_HOME", d.path());
+            // Any daemon a test auto-starts must never open a window.
+            std::env::set_var("VALET_DISPLAY", "headless");
+        }
         d
     });
     d.path()

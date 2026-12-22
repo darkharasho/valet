@@ -1,0 +1,293 @@
+mod common;
+use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::task::JoinHandle;
+use valet::auth::{Clients, clients_path};
+use valet::chrome::Display;
+use valet::rpc::Client;
+
+/// A fresh client name + token registered in the shared test home.
+fn new_client(name: &str) -> String {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    common::test_home();
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = clients_path();
+    let mut c = Clients::load(&path).unwrap();
+    let t = c.add(name).unwrap();
+    c.save(&path).unwrap();
+    t
+}
+
+fn audit_text() -> String {
+    std::fs::read_to_string(valet::paths::state_dir().join("audit.jsonl")).unwrap_or_default()
+}
+
+struct Daemon {
+    sock: PathBuf,
+    task: JoinHandle<anyhow::Result<()>>,
+    _dir: tempfile::TempDir,
+}
+
+async fn wait_for_socket(sock: &Path) {
+    for _ in 0..100 {
+        if UnixStream::connect(sock).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("daemon did not start");
+}
+
+async fn start() -> Daemon {
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run").join("valet.sock");
+    let s = sock.clone();
+    let task = tokio::spawn(async move { valet::daemon::serve(Display::Headless, &s).await });
+    wait_for_socket(&sock).await;
+    Daemon { sock, task, _dir: dir }
+}
+
+impl Daemon {
+    async fn stop(self, token: &str) {
+        let mut c = Client::connect(&self.sock, token.to_string()).await.unwrap();
+        c.call("shutdown", json!({})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), self.task).await.unwrap().unwrap().unwrap();
+        assert!(!self.sock.exists(), "socket removed on shutdown");
+    }
+}
+
+/// One raw request/response over a fresh connection.
+async fn raw(sock: &Path, line: &str) -> Value {
+    let s = UnixStream::connect(sock).await.unwrap();
+    let (r, mut w) = s.into_split();
+    w.write_all(line.as_bytes()).await.unwrap();
+    w.write_all(b"\n").await.unwrap();
+    let mut l = String::new();
+    BufReader::new(r).read_line(&mut l).await.unwrap();
+    serde_json::from_str(&l).unwrap()
+}
+
+fn find_ref(snap: &str, needle: &str) -> String {
+    let line = snap.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no '{needle}' in:\n{snap}"));
+    let i = line.rfind(" [").unwrap();
+    line[i + 2..line.len() - 1].to_owned()
+}
+
+const PAGE: &str = "<html><head><title>Daemon</title></head><body><h1>Daemon</h1><input aria-label=\"Name\"></body></html>";
+
+#[tokio::test]
+async fn roundtrip_open_snapshot_close() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("rt-client");
+    let base = common::serve_html(vec![("/a", PAGE.into())]).await;
+    let d = start().await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        let pong = c.call("ping", json!({})).await?;
+        assert_eq!(pong["version"], env!("CARGO_PKG_VERSION"));
+        let info = c.call("open", json!({"profile": "daemon-rt", "url": format!("{base}/a")})).await?;
+        let tab = info["tab"].as_str().unwrap().to_string();
+        assert_eq!(info["title"], "Daemon");
+        let snap = c.call("snapshot", json!({"tab": tab})).await?;
+        assert!(snap["text"].as_str().unwrap().contains("heading \"Daemon\""));
+        assert_eq!(snap["truncated"], false);
+        let shot = c.call("screenshot", json!({"tab": tab})).await?;
+        assert!(shot["png_base64"].as_str().unwrap().starts_with("iVBOR"));
+        assert_eq!(c.call("tabs", json!({})).await?.as_array().unwrap().len(), 1);
+        c.call("close", json!({"tab": tab})).await?;
+        let e = c.call("snapshot", json!({"tab": tab})).await.unwrap_err();
+        assert!(e.to_string().starts_with("unknown_tab:"), "{e}");
+        let e = c.call("bogus", json!({})).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request:"), "{e}");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn bad_token_unauthorized() {
+    let token = new_client("bt-client");
+    let d = start().await;
+    let before = audit_text().lines().count();
+    let mut c = Client::connect(&d.sock, "valet_nope".into()).await.unwrap();
+    let e = c.call("tabs", json!({})).await.unwrap_err();
+    assert!(e.to_string().starts_with("unauthorized:"), "{e}");
+    let e = Client::connect(&d.sock, String::new()).await.unwrap().call("open", json!({})).await.unwrap_err();
+    assert!(e.to_string().starts_with("unauthorized:"), "{e}");
+    // Also with an unknown method: auth is checked first.
+    let v = raw(&d.sock, r#"{"id":5,"token":"x","method":"bogus","params":{}}"#).await;
+    assert_eq!(v["error"]["code"], "unauthorized");
+    assert_eq!(v["id"], 5);
+    assert!(audit_text().lines().skip(before).all(|l| !l.contains("\"method\":\"tabs\"") || !l.contains("valet_nope")));
+    assert_eq!(audit_text().lines().count(), before, "unauthorized requests are not audited");
+    d.stop(&token).await;
+}
+
+#[tokio::test]
+async fn second_daemon_refused() {
+    let token = new_client("sd-client");
+    let d = start().await;
+    let e = valet::daemon::serve(Display::Headless, &d.sock).await.unwrap_err();
+    assert!(e.to_string().contains("another valet daemon is running"), "{e}");
+    // The first daemon still answers.
+    let mut c = Client::connect(&d.sock, token.clone()).await.unwrap();
+    c.call("ping", json!({})).await.unwrap();
+    d.stop(&token).await;
+}
+
+#[tokio::test]
+async fn stale_socket_replaced() {
+    let token = new_client("ss-client");
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("valet.sock");
+    std::fs::write(&sock, "stale").unwrap();
+    let s = sock.clone();
+    let task = tokio::spawn(async move { valet::daemon::serve(Display::Headless, &s).await });
+    wait_for_socket(&sock).await;
+    let mut c = Client::connect(&sock, token.clone()).await.unwrap();
+    c.call("ping", json!({})).await.unwrap();
+    c.call("shutdown", json!({})).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn socket_is_private() {
+    let token = new_client("sp-client");
+    let d = start().await;
+    let mode = std::fs::metadata(&d.sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let dmode = std::fs::metadata(d.sock.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dmode, 0o700);
+    d.stop(&token).await;
+}
+
+#[tokio::test]
+async fn loose_socket_dir_is_tightened() {
+    let token = new_client("ld-client");
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sock = dir.path().join("valet.sock");
+    let s = sock.clone();
+    let task = tokio::spawn(async move { valet::daemon::serve(Display::Headless, &s).await });
+    wait_for_socket(&sock).await;
+    assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+    let mut c = Client::connect(&sock, token).await.unwrap();
+    c.call("shutdown", json!({})).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn audit_records_calls() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("test");
+    let base = common::serve_html(vec![("/a", PAGE.into())]).await;
+    let d = start().await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        c.call("ping", json!({})).await?;
+        let info = c.call("open", json!({"profile": "daemon-audit", "url": format!("{base}/a")})).await?;
+        let tab = info["tab"].as_str().unwrap().to_string();
+        let snap = c.call("snapshot", json!({"tab": tab})).await?;
+        let r = find_ref(snap["text"].as_str().unwrap(), "textbox \"Name\"");
+        c.call("act", json!({"tab": tab, "ref": r, "action": "type", "value": "zq-secret-9"})).await?;
+        let e = c.call("act", json!({"tab": tab, "ref": "e999", "action": "type", "value": "zq-secret-9"})).await.unwrap_err();
+        assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+    let text = audit_text();
+    assert!(!text.contains("zq-secret-9"), "typed text leaked");
+    let mine: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["client"] == "test")
+        .collect();
+    let open = mine.iter().find(|v| v["method"] == "open").expect("open audited");
+    assert_eq!(open["profile"], "daemon-audit");
+    assert_eq!(open["ok"], true);
+    let act = mine.iter().find(|v| v["method"] == "act" && v["ok"] == true).expect("act audited");
+    assert_eq!(act["action"], "type");
+    assert_eq!(act["value_len"], 11);
+    let bad = mine.iter().find(|v| v["method"] == "act" && v["ok"] == false).expect("failed act audited");
+    assert!(bad["error"].as_str().unwrap().starts_with("stale_ref"));
+    assert!(mine.iter().all(|v| v["method"] != "ping"), "ping not audited");
+}
+
+#[tokio::test]
+async fn clients_reload_without_restart() {
+    let first = new_client("rl-first");
+    let d = start().await;
+    let mut c = Client::connect(&d.sock, first.clone()).await.unwrap();
+    c.call("tabs", json!({})).await.unwrap();
+    let second = new_client("rl-second");
+    let mut c2 = Client::connect(&d.sock, second).await.unwrap();
+    c2.call("tabs", json!({})).await.unwrap();
+    // Removing a client takes effect too.
+    let path = clients_path();
+    let mut all = Clients::load(&path).unwrap();
+    all.remove("rl-second").unwrap();
+    all.save(&path).unwrap();
+    let e = c2.call("tabs", json!({})).await.unwrap_err();
+    assert!(e.to_string().starts_with("unauthorized:"), "{e}");
+    d.stop(&first).await;
+}
+
+#[tokio::test]
+async fn oversized_line_rejected() {
+    let token = new_client("ov-client");
+    let d = start().await;
+    let s = UnixStream::connect(&d.sock).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let big = vec![b'a'; 1024 * 1024 + 10];
+    // The daemon may close before we finish writing.
+    let _ = w.write_all(&big).await;
+    let _ = w.write_all(b"\n").await;
+    let mut rd = BufReader::new(r);
+    let mut l = String::new();
+    rd.read_line(&mut l).await.unwrap();
+    let v: Value = serde_json::from_str(&l).unwrap();
+    assert_eq!(v["error"]["code"], "bad_request");
+    assert_eq!(v["id"], 0);
+    let mut rest = String::new();
+    assert_eq!(rd.read_line(&mut rest).await.unwrap_or(0), 0, "connection closed");
+    // A malformed line is answered but doesn't kill the daemon.
+    let v = raw(&d.sock, "not json").await;
+    assert_eq!(v["error"]["code"], "bad_request");
+    d.stop(&token).await;
+}
+
+#[tokio::test]
+async fn connect_or_start_spawns_daemon() {
+    let token = new_client("cs-client");
+    let sock = valet::paths::socket_path();
+    assert!(UnixStream::connect(&sock).await.is_err());
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_valet"));
+    let mut c = Client::connect_or_start_with(&exe, token.clone()).await.unwrap();
+    assert_eq!(c.call("ping", json!({})).await.unwrap()["version"], env!("CARGO_PKG_VERSION"));
+    // A second connect reuses the running daemon.
+    let mut c2 = Client::connect_or_start_with(&exe, token).await.unwrap();
+    c2.call("tabs", json!({})).await.unwrap();
+    c2.call("shutdown", json!({})).await.unwrap();
+    for _ in 0..100 {
+        if !sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!sock.exists());
+}

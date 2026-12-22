@@ -1,0 +1,324 @@
+//! `valet serve`: owns the BrowserPool and answers requests on a private
+//! Unix socket.
+
+use crate::actions::{self, Action};
+use crate::audit::{Audit, AuditEntry, now_rfc3339};
+use crate::auth::{Clients, clients_path};
+use crate::chrome::Display;
+use crate::paths;
+use crate::pool::BrowserPool;
+use crate::rpc::{MAX_LINE, Request, Response};
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+/// `clients.json`, reloaded whenever the file changes on disk.
+struct ClientStore {
+    path: PathBuf,
+    cached: Mutex<(Option<(SystemTime, u64, u64)>, Clients)>,
+}
+
+impl ClientStore {
+    fn new(path: PathBuf) -> Self {
+        ClientStore { path, cached: Mutex::new((None, Clients::default())) }
+    }
+
+    fn stamp(&self) -> Option<(SystemTime, u64, u64)> {
+        let m = std::fs::metadata(&self.path).ok()?;
+        Some((m.modified().ok()?, m.len(), m.ino()))
+    }
+
+    fn verify(&self, token: &str) -> Option<String> {
+        let stamp = self.stamp();
+        let mut g = self.cached.lock().unwrap_or_else(|p| p.into_inner());
+        if g.0 != stamp {
+            match Clients::load(&self.path) {
+                Ok(c) => *g = (stamp, c),
+                // An unreadable file keeps the last good list.
+                Err(e) => eprintln!("valet: cannot reload {}: {e:#}", self.path.display()),
+            }
+        }
+        g.1.verify(token)
+    }
+}
+
+struct Ctx {
+    pool: BrowserPool,
+    audit: Option<Audit>,
+    clients: ClientStore,
+    shutdown: Notify,
+}
+
+/// The socket's directory must be ours with mode 0700.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    match std::fs::metadata(dir) {
+        Ok(m) => {
+            if !m.is_dir() {
+                bail!("{} is not a directory", dir.display());
+            }
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            if m.uid() != uid {
+                bail!("refusing to use {}: owned by uid {}, not by you (uid {uid})", dir.display(), m.uid());
+            }
+            if m.permissions().mode() & 0o777 != 0o700 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(|| {
+                    format!("refusing to use {}: its mode is not 0700 and cannot be fixed", dir.display())
+                })?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => paths::private_dir(dir),
+        Err(e) => Err(e).with_context(|| format!("checking {}", dir.display())),
+    }
+}
+
+/// True if a daemon answers `ping` on `socket` within a second.
+async fn daemon_answers(socket: &Path) -> bool {
+    let probe = async {
+        let mut s = UnixStream::connect(socket).await.ok()?;
+        s.write_all(b"{\"id\":1,\"token\":\"\",\"method\":\"ping\",\"params\":{}}\n").await.ok()?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).await.ok()?;
+        let r: Response = serde_json::from_str(&line).ok()?;
+        r.result.map(|_| ())
+    };
+    matches!(tokio::time::timeout(Duration::from_secs(1), probe).await, Ok(Some(())))
+}
+
+pub async fn serve(display: Display, socket: &Path) -> Result<()> {
+    let dir = socket.parent().context("socket path has no parent directory")?;
+    ensure_private_dir(dir)?;
+    if std::fs::symlink_metadata(socket).is_ok() {
+        if daemon_answers(socket).await {
+            bail!("another valet daemon is running ({})", socket.display());
+        }
+        std::fs::remove_file(socket).with_context(|| format!("removing stale {}", socket.display()))?;
+    }
+    let listener = UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+
+    let state = paths::state_dir();
+    paths::private_dir(&state)?;
+    let audit = match Audit::open(&state.join("audit.jsonl")) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            let _ = std::fs::remove_file(socket);
+            return Err(e.context("opening the audit log"));
+        }
+    };
+    let ctx = Arc::new(Ctx {
+        pool: BrowserPool::new(display),
+        audit,
+        clients: ClientStore::new(clients_path()),
+        shutdown: Notify::new(),
+    });
+
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut conns = JoinSet::new();
+    loop {
+        tokio::select! {
+            r = listener.accept() => match r {
+                Ok((s, _)) => { conns.spawn(connection(ctx.clone(), s)); }
+                Err(e) => eprintln!("valet: accept failed: {e}"),
+            },
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
+            _ = ctx.shutdown.notified() => break,
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+        }
+    }
+    drop(listener);
+    conns.abort_all();
+    ctx.pool.shutdown().await;
+    let _ = std::fs::remove_file(socket);
+    Ok(())
+}
+
+/// Next request line, or None at EOF. `Err(())` means the line was too long.
+async fn read_line<R: AsyncBufReadExt + Unpin>(r: &mut R) -> std::io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let n = (&mut *r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_LINE && buf.last() != Some(&b'\n') {
+        return Ok(Some(Err(())));
+    }
+    Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
+}
+
+async fn connection(ctx: Arc<Ctx>, s: UnixStream) {
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    loop {
+        let (resp, close, shutdown) = match read_line(&mut r).await {
+            Ok(Some(Ok(line))) => {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Request>(line) {
+                    Ok(req) => {
+                        let is_shutdown = req.method == "shutdown";
+                        let resp = handle(&ctx, req).await;
+                        let stop = is_shutdown && resp.error.is_none();
+                        (resp, stop, stop)
+                    }
+                    Err(e) => (Response::err(0, "bad_request", &format!("invalid request: {e}")), false, false),
+                }
+            }
+            Ok(Some(Err(()))) => {
+                (Response::err(0, "bad_request", &format!("request line over {MAX_LINE} bytes")), true, false)
+            }
+            _ => return,
+        };
+        let mut out = serde_json::to_vec(&resp).unwrap_or_default();
+        out.push(b'\n');
+        let wrote = w.write_all(&out).await.is_ok();
+        if shutdown {
+            ctx.shutdown.notify_one();
+        }
+        if !wrote || close {
+            return;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenP {
+    profile: String,
+    url: String,
+}
+#[derive(Deserialize)]
+struct NavP {
+    tab: String,
+    url: String,
+}
+#[derive(Deserialize)]
+struct TabP {
+    tab: String,
+}
+#[derive(Deserialize)]
+struct ActP {
+    tab: String,
+    r#ref: String,
+    action: Action,
+    value: Option<String>,
+}
+
+fn params<T: serde::de::DeserializeOwned>(p: Value) -> Result<T> {
+    serde_json::from_value(p).map_err(|e| anyhow::anyhow!("bad_request: {e}"))
+}
+
+fn base_entry(client: &str, method: &str) -> AuditEntry {
+    AuditEntry {
+        ts: now_rfc3339(),
+        client: client.into(),
+        method: method.into(),
+        profile: None,
+        tab: None,
+        url: None,
+        r#ref: None,
+        action: None,
+        value_len: None,
+        ok: true,
+        error: None,
+    }
+}
+
+async fn handle(ctx: &Ctx, req: Request) -> Response {
+    let id = req.id;
+    if req.method == "ping" {
+        return Response::ok(id, json!({ "version": env!("CARGO_PKG_VERSION") }));
+    }
+    let Some(client) = ctx.clients.verify(&req.token) else {
+        return Response::err(id, "unauthorized", "missing or invalid token");
+    };
+    let mut entry = base_entry(&client, &req.method);
+    let result = dispatch(ctx, &req.method, req.params, &mut entry).await;
+    if let Err(e) = &result {
+        entry.ok = false;
+        let msg = e.to_string();
+        // Never keep anything beyond the code for `act`, which handles typed text.
+        entry.error = Some(if req.method == "act" { crate::rpc::split_code(&msg).0 } else { msg });
+    }
+    if let Some(a) = &ctx.audit
+        && let Err(e) = a.record(&entry)
+    {
+        eprintln!("valet: audit write failed: {e}");
+    }
+    match result {
+        Ok(v) => Response::ok(id, v),
+        Err(e) => Response::from_error(id, &e),
+    }
+}
+
+async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> Result<Value> {
+    let pool = &ctx.pool;
+    match method {
+        "open" => {
+            let p: OpenP = params(p)?;
+            entry.profile = Some(p.profile.clone());
+            entry.url = Some(p.url.clone());
+            Ok(serde_json::to_value(pool.open(&p.profile, &p.url).await?)?)
+        }
+        "navigate" => {
+            let p: NavP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            entry.url = Some(p.url.clone());
+            let s = pool.navigate(&p.tab, &p.url).await?;
+            Ok(json!({ "text": s.text, "truncated": s.truncated }))
+        }
+        "snapshot" => {
+            let p: TabP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            let s = pool.snapshot(&p.tab).await?;
+            Ok(json!({ "text": s.text, "truncated": s.truncated }))
+        }
+        "act" => {
+            let p: ActP = params(p)?;
+            let action = p.action_name();
+            *entry = AuditEntry::for_act(&entry.client, &p.tab, &p.r#ref, action, p.value.as_deref());
+            let r = actions::act(pool, &p.tab, &p.r#ref, p.action, p.value.as_deref()).await?;
+            Ok(serde_json::to_value(r)?)
+        }
+        "screenshot" => {
+            let p: TabP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            let png = pool.screenshot(&p.tab).await?;
+            Ok(json!({ "png_base64": base64::engine::general_purpose::STANDARD.encode(png) }))
+        }
+        "close" => {
+            let p: TabP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            pool.close(&p.tab).await?;
+            Ok(json!({}))
+        }
+        "tabs" => Ok(serde_json::to_value(pool.tabs().await?)?),
+        "shutdown" => Ok(json!({})),
+        other => bail!("bad_request: unknown method '{other}'"),
+    }
+}
+
+impl ActP {
+    fn action_name(&self) -> &'static str {
+        match self.action {
+            Action::Click => "click",
+            Action::Type => "type",
+            Action::Select => "select",
+            Action::Scroll => "scroll",
+            Action::Upload => "upload",
+        }
+    }
+}

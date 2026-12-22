@@ -1,4 +1,4 @@
-use valet::{auth, chrome, spike};
+use valet::{auth, chrome, daemon, paths, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -15,6 +15,12 @@ enum Cmd {
     Spike {
         #[command(subcommand)]
         step: SpikeStep,
+    },
+    /// Run the daemon on the private Unix socket.
+    Serve {
+        /// How to show the browser (default: $VALET_DISPLAY, else private).
+        #[arg(long, value_enum, env = "VALET_DISPLAY", default_value = "private")]
+        display: Mode,
     },
     /// Manage client tokens.
     Client {
@@ -59,6 +65,13 @@ enum Mode {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().cmd {
+        Cmd::Serve { display } => {
+            let display = match display {
+                Mode::Private => chrome::Display::Private,
+                Mode::Headless => chrome::Display::Headless,
+            };
+            daemon::serve(display, &paths::socket_path()).await
+        }
         Cmd::Client { action } => {
             let path = auth::clients_path();
             let mut clients = auth::Clients::load(&path)?;

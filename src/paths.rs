@@ -52,8 +52,8 @@ fn runtime_dir() -> PathBuf {
 
 /// Fallback uid for the runtime dir when XDG_RUNTIME_DIR is unset.
 fn uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0)
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
 }
 
 pub fn socket_path() -> PathBuf {
