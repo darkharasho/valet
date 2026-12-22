@@ -489,3 +489,26 @@ async fn only_http_urls_allowed() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn failed_open_leaves_no_tab() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-failopen", &format!("{base}/a")).await?;
+        let e = pool.open("pool-failopen", "http://127.0.0.1:1/").await.unwrap_err();
+        assert!(e.to_string().starts_with("navigation_failed:"), "{e}");
+        let tabs = pool.tabs().await?;
+        assert_eq!(tabs.iter().map(|t| t.tab.as_str()).collect::<Vec<_>>(), ["t1"], "{tabs:?}");
+        let e = pool.snapshot("t2").await.unwrap_err();
+        assert!(e.to_string().starts_with("unknown_tab:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

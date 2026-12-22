@@ -503,8 +503,11 @@ impl BrowserPool {
         let (entry, fresh) = self.browser_for(profile).await?;
         let created = self.create_tab(profile, &entry, fresh).await;
         drop(guard);
+        let id = match created {
+            Ok(id) => id,
+            Err(e) => return Err(self.fail(profile, &entry.cdp, e).await),
+        };
         let r = async {
-            let id = created?;
             let h = self.tab_handle(&id).await?;
             if url != "about:blank" {
                 self.go(&id, &h, url).await?;
@@ -514,7 +517,22 @@ impl BrowserPool {
         .await;
         match r {
             Ok(i) => Ok(i),
-            Err(e) => Err(self.fail(profile, &entry.cdp, e).await),
+            Err(e) => {
+                // The caller never learns this tab's id: don't leave it open.
+                let gone = self.state.inner.lock().unwrap().tabs.remove(&id);
+                if let Some(t) = gone {
+                    let (cdp, target) = (t.cdp.clone(), t.target.clone());
+                    drop(t);
+                    if !cdp.closed() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            cdp.call(None, "Target.closeTarget", json!({ "targetId": target })),
+                        )
+                        .await;
+                    }
+                }
+                Err(self.fail(profile, &entry.cdp, e).await)
+            }
         }
     }
 
