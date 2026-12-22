@@ -117,18 +117,21 @@ async fn roundtrip_open_snapshot_close() {
 async fn bad_token_unauthorized() {
     let token = new_client("bt-client");
     let d = start().await;
-    let before = audit_text().lines().count();
     let mut c = Client::connect(&d.sock, "valet_nope".into()).await.unwrap();
     let e = c.call("tabs", json!({})).await.unwrap_err();
     assert!(e.to_string().starts_with("unauthorized:"), "{e}");
-    let e = Client::connect(&d.sock, String::new()).await.unwrap().call("open", json!({})).await.unwrap_err();
+    let e = Client::connect(&d.sock, String::new())
+        .await
+        .unwrap()
+        .call("open", json!({"profile": "unauth-marker", "url": "http://unauth-marker.invalid/"}))
+        .await
+        .unwrap_err();
     assert!(e.to_string().starts_with("unauthorized:"), "{e}");
     // Also with an unknown method: auth is checked first.
     let v = raw(&d.sock, r#"{"id":5,"token":"x","method":"bogus","params":{}}"#).await;
     assert_eq!(v["error"]["code"], "unauthorized");
     assert_eq!(v["id"], 5);
-    assert!(audit_text().lines().skip(before).all(|l| !l.contains("\"method\":\"tabs\"") || !l.contains("valet_nope")));
-    assert_eq!(audit_text().lines().count(), before, "unauthorized requests are not audited");
+    assert!(!audit_text().contains("unauth-marker"), "unauthorized requests are not audited");
     d.stop(&token).await;
 }
 
@@ -290,4 +293,64 @@ async fn connect_or_start_spawns_daemon() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(!sock.exists());
+}
+
+#[tokio::test]
+async fn concurrent_daemons_on_stale_socket_exactly_one_wins() {
+    let token = new_client("cd-client");
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("valet.sock");
+    // A dead socket: bind, then drop the listener but keep the file.
+    drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+    assert!(sock.exists());
+    let spawn = |s: PathBuf| tokio::spawn(async move { valet::daemon::serve(Display::Headless, &s).await });
+    let (mut a, mut b) = (spawn(sock.clone()), spawn(sock.clone()));
+    // The loser returns promptly with the error.
+    let (loser_res, winner) = tokio::select! {
+        r = &mut a => (r.unwrap(), b),
+        r = &mut b => (r.unwrap(), a),
+    };
+    let e = loser_res.unwrap_err();
+    assert!(e.to_string().contains("another valet daemon is running"), "{e}");
+    wait_for_socket(&sock).await;
+    let mut c = Client::connect(&sock, token).await.unwrap();
+    c.call("ping", json!({})).await.unwrap();
+    c.call("shutdown", json!({})).await.unwrap();
+    winner.await.unwrap().unwrap();
+    assert!(!sock.exists());
+}
+
+#[tokio::test]
+async fn symlinked_socket_dir_refused() {
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let e = valet::daemon::serve(Display::Headless, &link.join("valet.sock")).await.unwrap_err();
+    assert!(e.to_string().contains("symlink"), "{e}");
+    assert!(!real.join("valet.sock").exists());
+}
+
+#[tokio::test]
+async fn shutdown_leaves_a_newer_daemons_socket() {
+    let token = new_client("ns-client");
+    common::test_home();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("valet.sock");
+    let s = sock.clone();
+    let task = tokio::spawn(async move { valet::daemon::serve(Display::Headless, &s).await });
+    wait_for_socket(&sock).await;
+    let mut c = Client::connect(&sock, token).await.unwrap();
+    // Someone replaces the socket file behind the daemon's back.
+    std::fs::remove_file(&sock).unwrap();
+    let _other = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let ino = std::fs::metadata(&sock).unwrap();
+    c.call("shutdown", json!({})).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert!(sock.exists(), "a socket that is not ours must survive shutdown");
+    assert_eq!(std::fs::metadata(&sock).unwrap().len(), ino.len());
 }

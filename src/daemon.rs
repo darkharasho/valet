@@ -60,8 +60,11 @@ struct Ctx {
 
 /// The socket's directory must be ours with mode 0700.
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    match std::fs::metadata(dir) {
+    match std::fs::symlink_metadata(dir) {
         Ok(m) => {
+            if m.file_type().is_symlink() {
+                bail!("refusing to use {}: it is a symlink", dir.display());
+            }
             if !m.is_dir() {
                 bail!("{} is not a directory", dir.display());
             }
@@ -95,9 +98,38 @@ async fn daemon_answers(socket: &Path) -> bool {
     matches!(tokio::time::timeout(Duration::from_secs(1), probe).await, Ok(Some(())))
 }
 
+/// Exclusive non-blocking lock on `valet.lock` next to the socket.
+fn lock_daemon(dir: &Path, socket: &Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("valet.lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: flock on a valid, owned fd.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("another valet daemon is running ({})", socket.display());
+        }
+        return Err(e).with_context(|| format!("locking {}", path.display()));
+    }
+    Ok(f)
+}
+
 pub async fn serve(display: Display, socket: &Path) -> Result<()> {
     let dir = socket.parent().context("socket path has no parent directory")?;
     ensure_private_dir(dir)?;
+    // Handlers first, so a signal during startup is not lost to the default action.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    // Held (via the open file) for the daemon's whole life; the check, removal
+    // and bind below happen under it, so two daemons can't race.
+    let _lock = lock_daemon(dir, socket)?;
     if std::fs::symlink_metadata(socket).is_ok() {
         if daemon_answers(socket).await {
             bail!("another valet daemon is running ({})", socket.display());
@@ -106,13 +138,19 @@ pub async fn serve(display: Display, socket: &Path) -> Result<()> {
     }
     let listener = UnixListener::bind(socket).with_context(|| format!("binding {}", socket.display()))?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    let our_ino = std::fs::symlink_metadata(socket).map(|m| m.ino()).ok();
+    let remove_ours = || {
+        if std::fs::symlink_metadata(socket).map(|m| Some(m.ino()) == our_ino).unwrap_or(false) {
+            let _ = std::fs::remove_file(socket);
+        }
+    };
 
     let state = paths::state_dir();
     paths::private_dir(&state)?;
     let audit = match Audit::open(&state.join("audit.jsonl")) {
         Ok(a) => Some(a),
         Err(e) => {
-            let _ = std::fs::remove_file(socket);
+            remove_ours();
             return Err(e.context("opening the audit log"));
         }
     };
@@ -123,8 +161,6 @@ pub async fn serve(display: Display, socket: &Path) -> Result<()> {
         shutdown: Notify::new(),
     });
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut conns = JoinSet::new();
     loop {
         tokio::select! {
@@ -141,7 +177,7 @@ pub async fn serve(display: Display, socket: &Path) -> Result<()> {
     drop(listener);
     conns.abort_all();
     ctx.pool.shutdown().await;
-    let _ = std::fs::remove_file(socket);
+    remove_ours();
     Ok(())
 }
 

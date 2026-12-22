@@ -19,6 +19,19 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// Longest request line the daemon accepts.
 pub const MAX_LINE: usize = 1024 * 1024;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_uid_must_match() {
+        let p = Path::new("/x/valet.sock");
+        assert!(check_peer(1000, 1000, p).is_ok());
+        let e = check_peer(0, 1000, p).unwrap_err().to_string();
+        assert!(e.contains("uid 0") && e.contains("not by you"), "{e}");
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Request {
     pub id: u64,
@@ -83,6 +96,9 @@ impl Client {
         let s = UnixStream::connect(socket)
             .await
             .with_context(|| format!("connecting to {}", socket.display()))?;
+        // SAFETY: getuid has no preconditions.
+        let mine = unsafe { libc::getuid() };
+        check_peer(s.peer_cred().context("reading the socket peer's credentials")?.uid(), mine, socket)?;
         let (r, w) = s.into_split();
         Ok(Client { reader: BufReader::new(r), writer: w, token, next_id: 1 })
     }
@@ -132,6 +148,17 @@ impl Client {
             (None, None) => Ok(Value::Null),
         }
     }
+}
+
+/// Refuse to talk to a socket served by another user.
+pub fn check_peer(peer_uid: u32, my_uid: u32, socket: &Path) -> Result<()> {
+    if peer_uid != my_uid {
+        bail!(
+            "refusing to use {}: it is served by uid {peer_uid}, not by you (uid {my_uid})",
+            socket.display()
+        );
+    }
+    Ok(())
 }
 
 fn spawn_daemon(exe: &Path) -> Result<()> {
