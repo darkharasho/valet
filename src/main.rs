@@ -1,6 +1,6 @@
 mod cli;
 
-use valet::{auth, chrome, daemon, paths, spike};
+use valet::{auth, chrome, daemon, mcp, paths, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -29,6 +29,8 @@ enum Cmd {
     },
     #[command(flatten)]
     Remote(cli::Remote),
+    /// Run an MCP server on stdio (token from $VALET_TOKEN).
+    Mcp,
     /// Manage client tokens.
     Client {
         #[command(subcommand)]
@@ -81,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
             };
             daemon::serve(display, &paths::socket_path()).await
         }
+        Cmd::Mcp => mcp::run_stdio(std::env::var("VALET_TOKEN").ok()).await,
         Cmd::Client { action } => {
             let path = auth::clients_path();
             let mut clients = auth::Clients::load(&path)?;

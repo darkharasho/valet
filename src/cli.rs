@@ -5,6 +5,7 @@ use base64::Engine;
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use valet::format;
 use valet::rpc::Client;
 
 #[derive(Subcommand)]
@@ -91,36 +92,17 @@ async fn go(cmd: Remote, json_out: bool, token: String) -> Result<()> {
     Ok(())
 }
 
-fn s(v: &Value) -> &str {
-    v.as_str().unwrap_or("")
-}
-
-fn tab_line(t: &Value) -> String {
-    format!("{}  {}  {}", s(&t["tab"]), s(&t["url"]), s(&t["title"]))
-}
-
 fn print_plain(cmd: &Remote, r: &Value) {
     match cmd {
-        Remote::Open { .. } => println!("{}", tab_line(r)),
-        Remote::Tabs => r.as_array().into_iter().flatten().for_each(|t| println!("{}", tab_line(t))),
+        Remote::Open { .. } => println!("{}", format::tab_line(r)),
+        Remote::Tabs => format::tabs_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Snapshot { .. } | Remote::Navigate { .. } => {
-            println!("{}", s(&r["text"]));
+            println!("{}", format::snapshot_text(r));
             if r["truncated"].as_bool() == Some(true) {
                 eprintln!("(snapshot truncated)");
             }
         }
-        Remote::Act { .. } => {
-            println!("{}", s(&r["diff"]));
-            if let Some(d) = r["dialog"].as_object() {
-                let msg = d.get("message").map(s).unwrap_or("");
-                let kind = d.get("kind").map(s).unwrap_or("");
-                let verdict = if d.get("accepted").and_then(Value::as_bool) == Some(true) { "accepted" } else { "dismissed" };
-                println!("dialog: {kind} \"{msg}\" ({verdict})");
-            }
-            for t in r["opened_tabs"].as_array().into_iter().flatten() {
-                println!("opened: {}", t.as_str().map(str::to_owned).unwrap_or_else(|| s(&t["tab"]).to_owned()));
-            }
-        }
+        Remote::Act { .. } => format::act_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Screenshot { out, .. } => println!("{}", out.display()),
         Remote::Close { .. } | Remote::Stop => {}
     }
