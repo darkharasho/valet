@@ -167,17 +167,11 @@ pub async fn type_text(
     strict: bool,
     secret: bool,
 ) -> Result<()> {
-    let s = Some(h.session.as_str());
     pool.verify_document(tab, h).await?;
     if secret {
         pool.mark_filled(tab, node);
     }
-    // A headless page is not focused, so focus events (a wrapper handing
-    // focus to its inner field) would not be delivered until later.
-    h.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
-    let r = type_focused(h, node, text, strict).await;
-    let _ = h.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false })).await;
-    r
+    type_focused(h, node, text, strict).await
 }
 
 async fn type_focused(h: &TabHandle, node: i64, text: &str, strict: bool) -> Result<()> {
@@ -205,13 +199,7 @@ async fn type_focused(h: &TabHandle, node: i64, text: &str, strict: bool) -> Res
          return 'ok'; }";
     let mut r = call_on(h, &obj, check, vec![json!(strict), json!(false)]).await?;
     if r == json!("wait") {
-        h.cdp
-            .call(
-                s,
-                "Runtime.evaluate",
-                json!({ "expression": "new Promise(r => setTimeout(r, 50))", "awaitPromise": true }),
-            )
-            .await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         r = call_on(h, &obj, check, vec![json!(strict), json!(true)]).await?;
     }
     if r != json!("ok") {

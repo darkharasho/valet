@@ -471,3 +471,33 @@ async fn secret_type_masks_before_typing_even_if_it_fails() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn act_type_does_not_blur_the_field() {
+    let (base, pool, p) = setup!(
+        "act-noblur",
+        vec![(
+            "/a",
+            "<html><body><h1 id=\"c\">blur 0</h1>\
+             <input aria-label=\"A\" onblur=\"window.n=(window.n||0)+1; c.textContent='blur '+window.n\">\
+             <input aria-label=\"B\"></body></html>"
+                .into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let a = find_ref(&s.text, "textbox \"A\"");
+        let b = find_ref(&s.text, "textbox \"B\"");
+        act(&pool, "t1", &a, Action::Type, Some("one")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("blur 0") && s.text.contains("value=\"one\""), "{}", s.text);
+        act(&pool, "t1", &b, Action::Type, Some("two")).await?;
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("value=\"two\""), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

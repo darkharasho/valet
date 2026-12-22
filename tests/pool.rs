@@ -717,3 +717,32 @@ async fn mark_after_navigation_stays_masked_across_snapshots() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn lagged_watcher_keeps_filled_masked() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![(
+        "/a",
+        "<html><body><input aria-label=\"Name\" value=\"plainvalue\"></body></html>".into(),
+    )])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-lagged", &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let line = s.text.lines().find(|l| l.contains("textbox \"Name\"")).unwrap();
+        let rf = line[line.rfind(" [").unwrap() + 2..line.len() - 1].to_owned();
+        pool.mark_filled("t1", pool.lookup_ref("t1", &rf)?);
+        pool.simulate_lagged("t1");
+        assert!(pool.lookup_ref("t1", &rf).is_err(), "refs are cleared");
+        let s = pool.snapshot("t1").await?;
+        assert!(s.text.contains("value=\"•••\"") && !s.text.contains("plainvalue"), "{}", s.text);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

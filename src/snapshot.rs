@@ -347,20 +347,17 @@ pub fn from_ax_tree_masked(nodes: &[Value], origin: &str, max_lines: usize, mask
     let mut refs = HashMap::new();
     let mut text = String::new();
     for (line, r) in &all {
-        // Redact the text only, never the trailing ` [eN]` ref marker.
-        let cut = line
-            .rfind(" [e")
-            .filter(|&i| line[i + 3..].strip_suffix(']').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
-            .unwrap_or(line.len());
-        let (body, tail) = line.split_at(cut);
-        let mut body = body.to_owned();
+        // Redact the text only, never the line's real ` [eN]` ref marker
+        // (page text that merely looks like one is redacted like the rest).
+        let tail = r.as_ref().map(|(k, _)| format!(" [{k}]")).filter(|t| line.ends_with(t.as_str())).unwrap_or_default();
+        let mut body = line[..line.len() - tail.len()].to_owned();
         for v in &secrets {
             if body.contains(v.as_str()) {
                 body = body.replace(v.as_str(), "•••");
             }
         }
         text.push_str(&body);
-        text.push_str(tail);
+        text.push_str(&tail);
         text.push('\n');
         if let Some((k, v)) = r {
             refs.insert(k.clone(), *v);
@@ -540,6 +537,22 @@ mod tests {
         let t = from_ax_tree_masked(&nodes, "o", 5000, &masked).text;
         let line = t.lines().find(|l| l.contains("textbox")).unwrap();
         assert!(line.ends_with("value=\"•••\" [e1234]"), "{line}");
+    }
+
+    #[test]
+    fn fake_ref_in_page_text_is_redacted() {
+        let nodes = vec![
+            n("1", "RootWebArea", "t", &["2", "3"]),
+            {
+                let mut f = n("2", "textbox", "Code", &[]);
+                f["value"] = json!({"value": "9876"});
+                f
+            },
+            n("3", "StaticText", "pin 9876 [e9876]", &[]),
+        ];
+        let masked: HashSet<i64> = [102].into();
+        let t = from_ax_tree_masked(&nodes, "o", 1500, &masked).text;
+        assert!(!t.contains("9876"), "{t}");
     }
 
     #[test]

@@ -396,6 +396,10 @@ impl BrowserPool {
         if let Some(ua) = &entry.ua {
             entry.cdp.call(s, "Emulation.setUserAgentOverride", json!({ "userAgent": ua })).await?;
         }
+        // A headless page is not focused: without this, focus events (a
+        // wrapper handing focus to its input) are not delivered. Left on, so
+        // nothing is ever blurred by turning it off.
+        entry.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
         let tree = entry.cdp.call(s, "Page.getFrameTree", json!({})).await?;
         let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
         Ok((session, frame))
@@ -423,8 +427,10 @@ impl BrowserPool {
                         // Events were lost: a navigation may be among them.
                         let Some(state) = weak.upgrade() else { break };
                         if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
+                            // Refs go, but `filled` stays: the document may be
+                            // the same, and ids never collide across documents,
+                            // so keeping them can only over-mask.
                             tab.invalidate();
-                            tab.reset_filled();
                         }
                         continue;
                     }
@@ -765,6 +771,14 @@ impl BrowserPool {
         }
         self.reset_doc(id);
         crate::settle::wait(&h.cdp, &h.session, self.settle_max).await
+    }
+
+    /// Test hook: what the watcher does when it lost events.
+    #[doc(hidden)]
+    pub fn simulate_lagged(&self, tab: &str) {
+        if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            t.invalidate();
+        }
     }
 
     /// Test hook: stop the tab's watcher from invalidating refs, as if it
