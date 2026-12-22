@@ -21,10 +21,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
+/// File stamp (mtime, size, inode) of the cached `clients.json`.
+type FileStamp = (SystemTime, u64, u64);
+
 /// `clients.json`, reloaded whenever the file changes on disk.
 struct ClientStore {
     path: PathBuf,
-    cached: Mutex<(Option<(SystemTime, u64, u64)>, Clients)>,
+    cached: Mutex<(Option<FileStamp>, Clients)>,
 }
 
 impl ClientStore {

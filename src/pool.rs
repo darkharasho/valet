@@ -692,10 +692,10 @@ impl BrowserPool {
         ids.sort_by_key(|id| tab_num(id));
         let mut out: Vec<TabInfo> = Vec::new();
         for id in ids {
-            if let Ok(h) = self.tab_handle(&id).await {
-                if let Ok(i) = self.info(&id, &h).await {
-                    out.push(i);
-                }
+            if let Ok(h) = self.tab_handle(&id).await
+                && let Ok(i) = self.info(&id, &h).await
+            {
+                out.push(i);
             }
         }
         Ok(out)

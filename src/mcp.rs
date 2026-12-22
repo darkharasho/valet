@@ -143,9 +143,7 @@ impl Server {
                 Err((code, message)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
             })
         };
-        if id.is_none() {
-            return None; // notifications never get a reply
-        }
+        id.as_ref()?; // notifications never get a reply
         match method {
             "initialize" => {
                 let v = msg["params"]["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL);
