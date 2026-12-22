@@ -2,7 +2,7 @@
 //! Only protocol messages go to stdout; diagnostics go to stderr.
 
 use crate::format;
-use crate::rpc::Client;
+use crate::rpc::{CallError, Client};
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -61,13 +61,33 @@ fn render(tool: &str, r: &Value) -> Value {
     }
 }
 
-struct Server {
+pub struct Server {
     token: Option<String>,
     client: Option<Client>,
+    /// Connect to this socket instead of starting the daemon (tests).
+    socket: Option<std::path::PathBuf>,
 }
 
+const READ_ONLY: [&str; 3] = ["snapshot", "tabs", "screenshot"];
+
 impl Server {
-    async fn call_tool(&mut self, params: &Value) -> Value {
+    pub fn new(token: Option<String>) -> Server {
+        Server { token: token.filter(|t| !t.is_empty()), client: None, socket: None }
+    }
+
+    /// A server that talks to the daemon socket at `socket` and never starts one.
+    pub fn with_socket(token: Option<String>, socket: std::path::PathBuf) -> Server {
+        Server { socket: Some(socket), ..Server::new(token) }
+    }
+
+    async fn connect(&self, token: String) -> Result<Client> {
+        match &self.socket {
+            Some(s) => Client::connect(s, token).await,
+            None => Client::connect_or_start(token).await,
+        }
+    }
+
+    pub async fn call_tool(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
         if !["open", "snapshot", "act", "navigate", "screenshot", "close", "tabs"].contains(&name) {
             return text_result(format!("unknown_tool: {name}"), true);
@@ -79,25 +99,34 @@ impl Server {
             Value::Null => json!({}),
             a => a.clone(),
         };
-        // Reconnect once if the daemon went away between calls.
+        let read_only = READ_ONLY.contains(&name);
+        // A lost connection is retried once, but never replays a request that may have been executed.
         for attempt in 0..2 {
             if self.client.is_none() {
-                match Client::connect_or_start(token.clone()).await {
+                match self.connect(token.clone()).await {
                     Ok(c) => self.client = Some(c),
                     Err(e) => return text_result(format!("{e:#}"), true),
                 }
             }
-            match self.client.as_mut().unwrap().call(name, args.clone()).await {
+            let err = match self.client.as_mut().unwrap().call(name, args.clone()).await {
                 Ok(r) => return render(name, &r),
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    // Daemon errors look like "<code>: <message>"; anything else is a transport failure.
-                    let daemon_error = msg.split_once(':').is_some_and(|(c, _)| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_'));
-                    if daemon_error || attempt == 1 {
-                        return text_result(msg, true);
-                    }
-                    self.client = None;
-                }
+                Err(e) => e,
+            };
+            let kind = err.downcast_ref::<CallError>();
+            if let Some(CallError::Daemon { .. }) | None = kind {
+                return text_result(format!("{err:#}"), true);
+            }
+            self.client = None; // the next call reconnects
+            let sent = matches!(kind, Some(CallError::Recv(_)));
+            if attempt == 1 || (sent && !read_only) {
+                return text_result(
+                    if sent && !read_only {
+                        "daemon_unavailable: connection lost after sending; the action may or may not have happened \u{2014} take a snapshot to check".to_owned()
+                    } else {
+                        format!("daemon_unavailable: {err:#}")
+                    },
+                    true,
+                );
             }
         }
         unreachable!()
@@ -140,7 +169,7 @@ impl Server {
 
 /// Serve MCP on stdin/stdout until stdin closes. Without a token, tool calls report how to set one.
 pub async fn run_stdio(token: Option<String>) -> Result<()> {
-    let mut server = Server { token, client: None };
+    let mut server = Server::new(token);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     while let Some(line) = lines.next_line().await? {
@@ -149,7 +178,8 @@ pub async fn run_stdio(token: Option<String>) -> Result<()> {
         }
         let out = match serde_json::from_str::<Value>(&line) {
             Ok(msg) if msg.is_object() => server.handle(msg).await,
-            Ok(_) | Err(_) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})),
+            Ok(_) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}})),
+            Err(_) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})),
         };
         if let Some(out) = out {
             stdout.write_all(format!("{out}\n").as_bytes()).await?;
@@ -157,4 +187,49 @@ pub async fn run_stdio(token: Option<String>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::UnixListener;
+
+    /// A daemon that reads one request per connection and hangs up without replying.
+    async fn hangup_daemon(path: &std::path::Path) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        let l = UnixListener::bind(path).unwrap();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { break };
+                let c = c.clone();
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    if BufReader::new(s).read_line(&mut line).await.unwrap_or(0) > 0 {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        count
+    }
+
+    #[tokio::test]
+    async fn lost_reply_is_not_replayed_for_act_but_is_for_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("valet.sock");
+        let count = hangup_daemon(&sock).await;
+        let mut s = Server::with_socket(Some("t".into()), sock);
+
+        let r = s.call_tool(&json!({"name":"act","arguments":{"tab":"t1","ref":"e1","action":"click"}})).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("daemon_unavailable:"), "{r}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let r = s.call_tool(&json!({"name":"tabs"})).await;
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().starts_with("daemon_unavailable:"), "{r}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3, "read-only tools retry once");
+    }
 }

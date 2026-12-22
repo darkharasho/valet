@@ -4,7 +4,7 @@
 //! Response: `{"id","result"}` or `{"id","error":{"code","message"}}`.
 
 use crate::paths;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::os::unix::fs::OpenOptionsExt;
@@ -84,6 +84,29 @@ pub fn split_code(msg: &str) -> (String, String) {
     ("internal".to_string(), msg.to_string())
 }
 
+/// Why a [`Client::call`] failed, so callers can tell whether the request may have reached the daemon.
+/// It travels inside an `anyhow::Error`; find it with `downcast_ref::<CallError>()`.
+#[derive(Debug)]
+pub enum CallError {
+    /// The daemon answered with an error.
+    Daemon { code: String, message: String },
+    /// Writing the request failed; the daemon cannot have acted on it.
+    Send(String),
+    /// The request was written but no usable reply arrived; the daemon may have acted on it.
+    Recv(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Daemon { code, message } => write!(f, "{code}: {message}"),
+            CallError::Send(m) | CallError::Recv(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
 pub struct Client {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
@@ -133,17 +156,24 @@ impl Client {
         let req = json!({ "id": id, "token": self.token, "method": method, "params": params });
         let mut line = serde_json::to_vec(&req)?;
         line.push(b'\n');
-        self.writer.write_all(&line).await.context("writing to the valet daemon")?;
+        let send = |e: std::io::Error| CallError::Send(format!("writing to the valet daemon: {e}"));
+        self.writer.write_all(&line).await.map_err(send)?;
         let mut buf = String::new();
-        if self.reader.read_line(&mut buf).await.context("reading from the valet daemon")? == 0 {
-            bail!("internal: the valet daemon closed the connection");
+        let n = self
+            .reader
+            .read_line(&mut buf)
+            .await
+            .map_err(|e| CallError::Recv(format!("reading from the valet daemon: {e}")))?;
+        if n == 0 {
+            return Err(CallError::Recv("internal: the valet daemon closed the connection".into()).into());
         }
-        let resp: Response = serde_json::from_str(&buf).context("internal: unreadable daemon response")?;
+        let resp: Response = serde_json::from_str(&buf)
+            .map_err(|e| CallError::Recv(format!("internal: unreadable daemon response: {e}")))?;
         if resp.id != id && resp.id != 0 {
-            bail!("internal: response id {} does not match request {id}", resp.id);
+            return Err(CallError::Recv(format!("internal: response id {} does not match request {id}", resp.id)).into());
         }
         match (resp.error, resp.result) {
-            (Some(e), _) => Err(anyhow!("{}: {}", e.code, e.message)),
+            (Some(e), _) => Err(CallError::Daemon { code: e.code, message: e.message }.into()),
             (None, Some(r)) => Ok(r),
             (None, None) => Ok(Value::Null),
         }

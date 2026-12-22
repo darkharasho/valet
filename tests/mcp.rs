@@ -123,6 +123,44 @@ fn initialize_and_list() {
 }
 
 #[test]
+fn protocol_edge_cases() {
+    let mut m = Mcp::start(Some(""));
+    // Empty token counts as missing.
+    let r = m.call("tabs", json!({}));
+    assert_eq!(text(&r), "set VALET_TOKEN (valet client add <name>)");
+    // String ids are echoed as strings.
+    m.send(json!({"jsonrpc":"2.0","id":"abc","method":"ping"}));
+    let r = m.recv();
+    assert_eq!(r["id"], "abc");
+    // Invalid JSON.
+    let w = m.stdin.as_mut().unwrap();
+    writeln!(w, "{{not json").unwrap();
+    let r = m.recv();
+    assert_eq!(r["error"]["code"], -32700);
+    assert!(r["id"].is_null());
+    // Batch arrays are not supported.
+    m.send(json!([{"jsonrpc":"2.0","id":1,"method":"ping"}]));
+    let r = m.recv();
+    assert_eq!(r["error"]["code"], -32600);
+    assert!(r["id"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnects_after_daemon_restart() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let _serial = DAEMON.lock().await;
+    let token = new_token();
+    let _guard = StopGuard(token.clone());
+    let mut m = Mcp::start(Some(&token));
+    assert!(m.call("tabs", json!({}))["result"]["isError"].is_null());
+    assert!(valet(Some(&token), &["stop"]).status.success());
+    let r = m.call("tabs", json!({}));
+    assert!(r["result"]["isError"].is_null(), "{r}");
+}
+
+#[test]
 fn unknown_method() {
     let mut m = Mcp::start(None);
     m.send(json!({"jsonrpc":"2.0","id":5,"method":"nope"}));
