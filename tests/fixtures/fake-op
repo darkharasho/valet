@@ -7,7 +7,7 @@ if [ -n "$FAKE_OP_LOG" ]; then
 fi
 case "$1" in
   read)
-    [ -f "$d/read_sleep" ] && exec sleep "$(cat "$d/read_sleep")"
+    if [ -f "$d/read_sleep" ]; then echo $$ > "$d/read_pid"; exec sleep "$(cat "$d/read_sleep")"; fi
     [ -f "$d/read_delay" ] && sleep "$(cat "$d/read_delay")"
     if [ -f "$d/read_err" ]; then cat "$d/read_err" >&2; exit 1; fi
     cat "$d/token"; exit 0 ;;

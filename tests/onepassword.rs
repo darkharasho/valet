@@ -162,17 +162,21 @@ async fn read_timeout_kills_op() {
     let e = op.items().await.unwrap_err().to_string();
     assert!(e.starts_with("onepassword_unavailable:"), "{e}");
     assert!(t.elapsed() < Duration::from_secs(3));
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Bracket trick keeps pgrep from matching itself.
-    let dir = r.dir.path().to_string_lossy().replacen('/', "[/]", 1);
-    let out = std::process::Command::new("pgrep")
-        .args(["-f", &format!("{dir}/fake-op")])
-        .output()
+    let pid: u32 = std::fs::read_to_string(r.path("read_pid"))
+        .unwrap()
+        .trim()
+        .parse()
         .unwrap();
+    let proc = format!("/proc/{pid}");
+    for _ in 0..20 {
+        if !Path::new(&proc).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(
-        out.stdout.is_empty(),
-        "fake op still running: {}",
-        String::from_utf8_lossy(&out.stdout)
+        !Path::new(&proc).exists(),
+        "fake op (pid {pid}) still running"
     );
 }
 
