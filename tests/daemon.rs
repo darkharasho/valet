@@ -10,10 +10,25 @@ use valet::auth::{Clients, clients_path};
 use valet::chrome::Display;
 use valet::rpc::Client;
 
+/// Shared test home, with `config.json` written exactly once (atomically)
+/// before any daemon in this binary can read it.
+fn home() -> &'static Path {
+    static CFG: std::sync::Once = std::sync::Once::new();
+    let h = common::test_home();
+    CFG.call_once(|| {
+        let cfg = valet::config::config_path();
+        std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let tmp = cfg.with_extension("json.tmp");
+        std::fs::write(&tmp, r#"{"onepassword":{"insecure_loopback_http":true}}"#).unwrap();
+        std::fs::rename(&tmp, &cfg).unwrap();
+    });
+    h
+}
+
 /// A fresh client name + token registered in the shared test home.
 fn new_client(name: &str) -> String {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    common::test_home();
+    home();
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = clients_path();
     let mut c = Clients::load(&path).unwrap();
@@ -43,7 +58,7 @@ async fn wait_for_socket(sock: &Path) {
 }
 
 async fn start() -> Daemon {
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("run").join("valet.sock");
     let s = sock.clone();
@@ -86,10 +101,7 @@ impl OpRig {
 
 /// Daemon wired to a fake `op`; loopback http matching is enabled in config.
 async fn start_with_rig(rig: &OpRig) -> Daemon {
-    common::test_home();
-    let cfg = valet::config::config_path();
-    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-    std::fs::write(&cfg, r#"{"onepassword":{"insecure_loopback_http":true}}"#).unwrap();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("run").join("valet.sock");
     let s = sock.clone();
@@ -150,6 +162,11 @@ async fn audit_has_login_without_secrets() {
         let tab = info["tab"].as_str().unwrap().to_string();
         let res = c.call("login", json!({"tab": tab})).await?;
         assert_eq!(res["status"], "logged_in", "{res}");
+        // A page on another host than the item's: no match.
+        let port = base.rsplit(':').next().unwrap();
+        c.call("navigate", json!({"tab": tab, "url": format!("http://localhost:{port}/one")})).await?;
+        let nm = c.call("login", json!({"tab": tab})).await?;
+        assert_eq!(nm["status"], "no_match", "{nm}");
         // An error path: unknown tab.
         let e = c.call("login", json!({"tab": "nope"})).await.unwrap_err();
         assert!(e.to_string().starts_with("unknown_tab:"), "{e}");
@@ -171,6 +188,7 @@ async fn audit_has_login_without_secrets() {
     assert_eq!(ok["profile"], "daemon-login-audit");
     assert!(ok["url"].as_str().unwrap().ends_with("/home"), "{ok}");
     assert!(ok["tab"].is_string());
+    assert!(lines.iter().any(|v| v["status"] == "no_match" && v["ok"] == true), "{lines:?}");
     assert!(lines.iter().any(|v| v["ok"] == false && v["error"].as_str().is_some_and(|e| e.starts_with("unknown_tab"))));
     let log = std::fs::read_to_string(valet::paths::state_dir().join("daemon.log")).unwrap_or_default();
     for secret in [OP_TOKEN, OP_USER, OP_PW, "735190"] {
@@ -227,10 +245,8 @@ async fn op_reset_clears_cooldown() {
 #[tokio::test]
 async fn op_unavailable_error_code() {
     let token = new_client("opdown-client");
-    let rig = OpRig::new(&[]);
-    std::fs::remove_file(rig.dir.path().join("items.json")).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    common::test_home();
+    home();
     let sock = dir.path().join("run").join("valet.sock");
     let s = sock.clone();
     let task = tokio::spawn(async move {
@@ -343,7 +359,7 @@ async fn second_daemon_refused() {
 #[tokio::test]
 async fn stale_socket_replaced() {
     let token = new_client("ss-client");
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("valet.sock");
     std::fs::write(&sock, "stale").unwrap();
@@ -370,7 +386,7 @@ async fn socket_is_private() {
 #[tokio::test]
 async fn loose_socket_dir_is_tightened() {
     let token = new_client("ld-client");
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let sock = dir.path().join("valet.sock");
@@ -515,7 +531,7 @@ async fn connect_or_start_spawns_daemon() {
 #[tokio::test]
 async fn concurrent_daemons_on_stale_socket_exactly_one_wins() {
     let token = new_client("cd-client");
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("valet.sock");
     // A dead socket: bind, then drop the listener but keep the file.
@@ -540,7 +556,7 @@ async fn concurrent_daemons_on_stale_socket_exactly_one_wins() {
 
 #[tokio::test]
 async fn symlinked_socket_dir_refused() {
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let real = dir.path().join("real");
     std::fs::create_dir(&real).unwrap();
@@ -555,7 +571,7 @@ async fn symlinked_socket_dir_refused() {
 #[tokio::test]
 async fn shutdown_leaves_a_newer_daemons_socket() {
     let token = new_client("ns-client");
-    common::test_home();
+    home();
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("valet.sock");
     let s = sock.clone();
