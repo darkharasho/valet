@@ -302,3 +302,51 @@ async fn push_state_clears_refs() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn refs_stable_across_snapshots() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-stable", &format!("{base}/a")).await?;
+        let s1 = pool.snapshot("t1").await?;
+        let s2 = pool.snapshot("t1").await?;
+        assert_eq!(s1.text, s2.text);
+        assert_eq!(s1.refs, s2.refs);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn refs_not_reused_across_documents() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-noreuse", &format!("{base}/a")).await?;
+        let a = pool.snapshot("t1").await?;
+        let b = pool.navigate("t1", &format!("{base}/b")).await?;
+        assert!(!a.refs.is_empty() && !b.refs.is_empty());
+        for r in a.refs.keys() {
+            assert!(!b.refs.contains_key(r), "{r} reused");
+            assert!(pool.lookup_ref("t1", r).unwrap_err().to_string().starts_with("stale_ref:"));
+        }
+        for r in b.refs.keys() {
+            assert!(pool.lookup_ref("t1", r).is_ok());
+        }
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

@@ -61,6 +61,12 @@ struct Tab {
     cdp: Arc<Cdp>,
     refs: HashMap<String, i64>,
     refs_url: String,
+    /// Never reset for the tab's lifetime, so a ref is never reused.
+    next_ref: u64,
+    /// backendDOMNodeId -> stable ref, for the current document only.
+    doc_refs: HashMap<i64, String>,
+    /// Text of the tab's latest snapshot (what the agent last saw).
+    last_text: String,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
 }
@@ -112,6 +118,48 @@ fn origin_of(url: &str) -> String {
         }
         None => url.to_owned(),
     }
+}
+
+/// Rewrite a fresh snapshot (refs numbered e1..eN for this snapshot only) to
+/// the tab's stable refs: a backend node keeps its ref for the whole document,
+/// new nodes get the next never-used number.
+fn stabilize(t: &mut Tab, snap: &mut Snapshot) {
+    let mut olds: Vec<(String, i64)> = snap.refs.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    olds.sort_by_key(|(k, _)| k.trim_start_matches('e').parse::<u64>().unwrap_or(u64::MAX));
+    let mut rename: HashMap<String, String> = HashMap::new();
+    let mut refs = HashMap::new();
+    for (old, node) in olds {
+        let new = match t.doc_refs.get(&node) {
+            Some(r) => r.clone(),
+            None => {
+                t.next_ref += 1;
+                let r = format!("e{}", t.next_ref);
+                t.doc_refs.insert(node, r.clone());
+                r
+            }
+        };
+        refs.insert(new.clone(), node);
+        rename.insert(old, new);
+    }
+    let mut text = String::with_capacity(snap.text.len());
+    for line in snap.text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let nl = &line[body.len()..];
+        if let Some(i) = body.rfind(" [e")
+            && let Some(num) = body[i + 3..].strip_suffix(']')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && let Some(new) = rename.get(&format!("e{num}"))
+        {
+            text.push_str(&body[..i]);
+            text.push_str(&format!(" [{new}]"));
+        } else {
+            text.push_str(body);
+        }
+        text.push_str(nl);
+    }
+    snap.text = text;
+    snap.refs = refs;
 }
 
 fn tab_num(id: &str) -> u64 {
@@ -267,6 +315,7 @@ impl BrowserPool {
                 {
                     tab.refs.clear();
                     tab.refs_url.clear();
+                    tab.doc_refs.clear();
                 }
             }
         });
@@ -279,6 +328,9 @@ impl BrowserPool {
                 cdp: entry.cdp.clone(),
                 refs: HashMap::new(),
                 refs_url: String::new(),
+                next_ref: 0,
+                doc_refs: HashMap::new(),
+                last_text: String::new(),
                 watcher,
             },
         );
@@ -286,7 +338,7 @@ impl BrowserPool {
     }
 
     /// Turn an error into `browser_exited:` when the browser is gone.
-    async fn fail(&self, profile: &str, cdp: &Arc<Cdp>, err: anyhow::Error) -> anyhow::Error {
+    pub(crate) async fn fail(&self, profile: &str, cdp: &Arc<Cdp>, err: anyhow::Error) -> anyhow::Error {
         if err.to_string().contains("connection closed") || cdp.closed() {
             let end = Instant::now() + Duration::from_secs(3);
             loop {
@@ -333,11 +385,37 @@ impl BrowserPool {
         Ok(h)
     }
 
-    pub(crate) fn set_refs(&self, tab: &str, refs: HashMap<String, i64>, url: String) {
+    /// The document changed: no ref is valid until the next snapshot. The
+    /// ref counter is kept so old refs are never reissued.
+    fn reset_doc(&self, tab: &str) {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
-            t.refs = refs;
-            t.refs_url = url;
+            t.refs.clear();
+            t.refs_url.clear();
+            t.doc_refs.clear();
         }
+    }
+
+    /// Give the snapshot's refs their stable names (see `stabilize`), record
+    /// them as the tab's valid refs and remember the text.
+    fn commit_snapshot(&self, tab: &str, snap: &mut Snapshot, url: String) {
+        if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            stabilize(t, snap);
+            t.refs = snap.refs.clone();
+            t.refs_url = url;
+            t.last_text = snap.text.clone();
+        }
+    }
+
+    fn set_last_text(&self, tab: &str, text: &str) {
+        if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
+            t.last_text = text.to_owned();
+        }
+    }
+
+    /// Text of the tab's latest snapshot (empty if none yet).
+    #[doc(hidden)]
+    pub fn last_snapshot_text(&self, tab: &str) -> String {
+        self.state.inner.lock().unwrap().tabs.get(tab).map(|t| t.last_text.clone()).unwrap_or_default()
     }
 
     #[doc(hidden)]
@@ -424,7 +502,7 @@ impl BrowserPool {
         if let Some(err) = r["errorText"].as_str() {
             bail!("navigation_failed: {err} ({url})");
         }
-        self.set_refs(id, HashMap::new(), String::new());
+        self.reset_doc(id);
         crate::settle::wait(&h.cdp, &h.session, self.settle_max).await
     }
 
@@ -432,8 +510,8 @@ impl BrowserPool {
         let tree = h.cdp.call(Some(&h.session), "Accessibility.getFullAXTree", json!({})).await?;
         let nodes: Vec<Value> = tree["nodes"].as_array().cloned().unwrap_or_default();
         let url = Self::eval_str(h, "location.href").await?;
-        let snap = snapshot::from_ax_tree(&nodes, &origin_of(&url), snapshot::DEFAULT_MAX_LINES);
-        self.set_refs(id, snap.refs.clone(), url);
+        let mut snap = snapshot::from_ax_tree(&nodes, &origin_of(&url), snapshot::DEFAULT_MAX_LINES);
+        self.commit_snapshot(id, &mut snap, url);
         Ok(snap)
     }
 
@@ -444,6 +522,7 @@ impl BrowserPool {
             let mut snap = self.take_snapshot(tab, &h).await?;
             if !settled {
                 snap.text.push_str(&format!("# Page still loading after {}s.\n", self.settle_max.as_secs()));
+                self.set_last_text(tab, &snap.text);
             }
             Ok(snap)
         }

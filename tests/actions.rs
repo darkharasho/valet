@@ -1,0 +1,191 @@
+mod common;
+use valet::actions::{Action, act};
+use valet::chrome::Display;
+use valet::pool::BrowserPool;
+
+fn find_ref(snap: &str, needle: &str) -> String {
+    let line = snap.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no '{needle}' in:\n{snap}"));
+    let i = line.rfind(" [").unwrap();
+    line[i + 2..line.len() - 1].to_owned()
+}
+
+macro_rules! setup {
+    ($profile:expr, $pages:expr) => {{
+        if common::chrome_or_skip().is_none() {
+            return;
+        }
+        common::test_home();
+        let base = common::serve_html($pages).await;
+        let pool = BrowserPool::new(Display::Headless);
+        (base, pool, $profile)
+    }};
+}
+
+#[tokio::test]
+async fn click_link_navigates() {
+    let (base, pool, p) = setup!(
+        "act-click",
+        vec![
+            ("/a", "<html><body><h1>Page A</h1><a href=\"/b\">Docs</a></body></html>".into()),
+            ("/b", "<html><body><h1>Page B</h1></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "link \"Docs\""), Action::Click, None).await?;
+        assert!(res.url.ends_with("/b"), "{}", res.url);
+        assert!(res.diff.contains("+ - heading \"Page B\""), "{}", res.diff);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn type_and_select() {
+    let (base, pool, p) = setup!(
+        "act-type",
+        vec![(
+            "/a",
+            "<html><body><input aria-label=\"Name\" value=\"old\"><select aria-label=\"Country\"><option>USA</option><option>Canada</option></select></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let t = find_ref(&s.text, "textbox \"Name\"");
+        let c = find_ref(&s.text, "combobox \"Country\"");
+        let res = act(&pool, "t1", &t, Action::Type, Some("hello")).await?;
+        assert!(res.diff.contains("value=\"hello\""), "{}", res.diff);
+        let res = act(&pool, "t1", &c, Action::Select, Some("Canada")).await?;
+        assert!(res.diff.contains("value=\"Canada\""), "{}", res.diff);
+        let e = act(&pool, "t1", &c, Action::Select, Some("Mars")).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request: no option \"Mars\""), "{e}");
+        let e = act(&pool, "t1", &t, Action::Type, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn alert_is_dismissed() {
+    let (base, pool, p) = setup!(
+        "act-alert",
+        vec![("/a", "<html><body><button onclick=\"alert('hi')\">Go</button></body></html>".into())]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await?;
+        let d = res.dialog.expect("dialog");
+        assert_eq!((d.kind.as_str(), d.message.as_str(), d.accepted), ("alert", "hi", true));
+        tokio::time::timeout(std::time::Duration::from_secs(5), pool.snapshot("t1")).await??;
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn confirm_is_cancelled() {
+    let (base, pool, p) = setup!(
+        "act-confirm",
+        vec![(
+            "/a",
+            "<html><body><h1 id=\"r\">none</h1><button onclick=\"document.getElementById('r').textContent=String(confirm('sure?'))\">Go</button></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await?;
+        let d = res.dialog.expect("dialog");
+        assert_eq!((d.kind.as_str(), d.accepted), ("confirm", false));
+        assert!(res.diff.contains("heading \"false\""), "{}", res.diff);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn stale_and_unknown_ref() {
+    let (base, pool, p) = setup!(
+        "act-stale",
+        vec![
+            ("/a", "<html><body><h1>Page A</h1><a href=\"/b\">Docs</a></body></html>".into()),
+            ("/b", "<html><body><h1>Page B</h1><a href=\"/a\">Back</a></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let link = find_ref(&s.text, "link \"Docs\"");
+        pool.navigate("t1", &format!("{base}/b")).await?;
+        let e = act(&pool, "t1", &link, Action::Click, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        let e = act(&pool, "t1", "e999", Action::Click, None).await.unwrap_err();
+        assert!(e.to_string().starts_with("stale_ref:"), "{e}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn target_blank_opens_tab() {
+    let (base, pool, p) = setup!(
+        "act-blank",
+        vec![
+            ("/a", "<html><body><a href=\"/b\" target=\"_blank\">New</a></body></html>".into()),
+            ("/b", "<html><body><h1>Page B</h1></body></html>".into()),
+        ]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "link \"New\""), Action::Click, None).await?;
+        assert_eq!(res.opened_tabs, vec!["t2".to_string()]);
+        assert!(pool.tabs().await?.iter().any(|t| t.tab == "t2"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn upload_and_scroll() {
+    let (base, pool, p) = setup!(
+        "act-upload",
+        vec![(
+            "/a",
+            "<html><body><input type=\"file\" id=\"f\"><div style=\"height:3000px\"></div><button>Bottom</button></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let f = s.text.lines().find(|l| l.contains("[e") && !l.contains("Bottom")).map(|l| l[l.rfind(" [").unwrap() + 2..l.len() - 1].to_owned());
+        let f = f.expect("file input ref");
+        let e = act(&pool, "t1", &f, Action::Upload, Some("/nonexistent")).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request:"), "{e}");
+        let tmp = tempfile::NamedTempFile::new()?;
+        act(&pool, "t1", &f, Action::Upload, Some(tmp.path().to_str().unwrap())).await?;
+        let b = find_ref(&s.text, "button \"Bottom\"");
+        act(&pool, "t1", &b, Action::Scroll, None).await?;
+        act(&pool, "t1", &b, Action::Scroll, Some("down")).await?;
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
