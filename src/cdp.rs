@@ -105,13 +105,31 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = json!(s);
         }
+        if self.closed() {
+            bail!("DevTools connection closed");
+        }
         let (otx, orx) = oneshot::channel();
         self.pending.lock().await.insert(id, otx);
         self.tx.send(msg.to_string()).map_err(|_| anyhow!("DevTools connection closed"))?;
-        tokio::time::timeout(std::time::Duration::from_secs(60), orx)
-            .await
-            .with_context(|| format!("{method} timed out"))?
-            .map_err(|_| anyhow!("DevTools connection closed"))?
+        // Poll so a dead socket fails fast instead of waiting out the timeout
+        // (the reader may have drained `pending` just before we inserted).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        tokio::pin!(orx);
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), &mut orx).await {
+                Ok(res) => return res.map_err(|_| anyhow!("DevTools connection closed"))?,
+                Err(_) => {
+                    if self.closed() {
+                        self.pending.lock().await.remove(&id);
+                        bail!("DevTools connection closed");
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        self.pending.lock().await.remove(&id);
+                        bail!("{method} timed out");
+                    }
+                }
+            }
+        }
     }
 
     /// Attach to a target with a flattened session; returns the session id.

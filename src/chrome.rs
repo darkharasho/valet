@@ -117,6 +117,11 @@ impl Browser {
         Ok(browser)
     }
 
+    /// The child's pid (the `dbus-run-session` wrapper in Private mode).
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
