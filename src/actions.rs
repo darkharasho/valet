@@ -172,26 +172,49 @@ pub async fn type_text(
     if secret {
         pool.mark_filled(tab, node);
     }
+    // A headless page is not focused, so focus events (a wrapper handing
+    // focus to its inner field) would not be delivered until later.
+    h.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
+    let r = type_focused(h, node, text, strict).await;
+    let _ = h.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": false })).await;
+    r
+}
+
+async fn type_focused(h: &TabHandle, node: i64, text: &str, strict: bool) -> Result<()> {
+    let s = Some(h.session.as_str());
     h.cdp.call(s, "DOM.focus", json!({ "backendNodeId": node })).await.map_err(node_err)?;
     let obj = resolve(h, node).await?;
-    let focused = call_on(
-        h,
-        &obj,
-        "function(strict) { const w = this.ownerDocument.defaultView; \
-         if (!w || w !== w.top) return false; \
-         if (this.isContentEditable) document.getSelection().selectAllChildren(this); else this.select?.(); \
-         if (strict) return this.getRootNode().activeElement === this; \
-         let a = document.activeElement; \
-         while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
-         if (!a) return false; \
-         if (a === this) return true; \
-         if (a.tagName === 'IFRAME' || a.tagName === 'FRAME') return false; \
-         for (let n = a; n; n = n.parentNode || n.host) if (n === this) return true; \
-         return false; }",
-        vec![json!(strict)],
-    )
-    .await?;
-    if focused != json!(true) {
+    // A wrapper may hand focus to an inner field a moment later (the focus
+    // event is not always delivered inside the DOM.focus call): if focus is
+    // on a non-editable wrapper, wait a tick and look again.
+    let check = "function(strict, last) { const w = this.ownerDocument.defaultView; \
+         if (!w || w !== w.top) return 'no'; \
+         let t = this, ok = false; \
+         if (strict) ok = this.getRootNode().activeElement === this; \
+         else { \
+           let a = document.activeElement; \
+           while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement; \
+           if (a === this) ok = true; \
+           else if (a && a.tagName !== 'IFRAME' && a.tagName !== 'FRAME') { \
+             for (let n = a; n; n = n.parentNode || n.host) if (n === this) { ok = true; t = a; break; } \
+           } \
+         } \
+         if (!ok) return 'no'; \
+         if (t === this && !strict && !last && !this.isContentEditable && typeof this.select !== 'function') return 'wait'; \
+         if (t.isContentEditable) document.getSelection().selectAllChildren(t); else t.select?.(); \
+         return 'ok'; }";
+    let mut r = call_on(h, &obj, check, vec![json!(strict), json!(false)]).await?;
+    if r == json!("wait") {
+        h.cdp
+            .call(
+                s,
+                "Runtime.evaluate",
+                json!({ "expression": "new Promise(r => setTimeout(r, 50))", "awaitPromise": true }),
+            )
+            .await?;
+        r = call_on(h, &obj, check, vec![json!(strict), json!(true)]).await?;
+    }
+    if r != json!("ok") {
         bail!("bad_request: the element did not take focus in the top frame");
     }
     h.cdp.call(s, "Input.insertText", json!({ "text": text })).await?;

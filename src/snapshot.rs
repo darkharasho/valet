@@ -347,13 +347,20 @@ pub fn from_ax_tree_masked(nodes: &[Value], origin: &str, max_lines: usize, mask
     let mut refs = HashMap::new();
     let mut text = String::new();
     for (line, r) in &all {
-        let mut line = line.clone();
+        // Redact the text only, never the trailing ` [eN]` ref marker.
+        let cut = line
+            .rfind(" [e")
+            .filter(|&i| line[i + 3..].strip_suffix(']').is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())))
+            .unwrap_or(line.len());
+        let (body, tail) = line.split_at(cut);
+        let mut body = body.to_owned();
         for v in &secrets {
-            if line.contains(v.as_str()) {
-                line = line.replace(v.as_str(), "•••");
+            if body.contains(v.as_str()) {
+                body = body.replace(v.as_str(), "•••");
             }
         }
-        text.push_str(&line);
+        text.push_str(&body);
+        text.push_str(tail);
         text.push('\n');
         if let Some((k, v)) = r {
             refs.insert(k.clone(), *v);
@@ -515,6 +522,24 @@ mod tests {
         let t = from_ax_tree_masked(&nodes, "o", 1500, &masked).text;
         assert!(!t.contains("123456"), "{t}");
         assert!(t.contains("Your code is ••• ok"), "{t}");
+    }
+
+    #[test]
+    fn redaction_keeps_ref_markers() {
+        // The masked textbox is the 1234th ref and its value is "1234".
+        let ids: Vec<String> = (2..=1235).map(|i| i.to_string()).collect();
+        let kids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut nodes = vec![n("1", "RootWebArea", "t", &kids)];
+        for id in &ids[..1233] {
+            nodes.push(n(id, "button", "b", &[]));
+        }
+        let mut f = n("1235", "textbox", "Code", &[]);
+        f["value"] = json!({"value": "1234"});
+        nodes.push(f);
+        let masked: HashSet<i64> = [1335].into();
+        let t = from_ax_tree_masked(&nodes, "o", 5000, &masked).text;
+        let line = t.lines().find(|l| l.contains("textbox")).unwrap();
+        assert!(line.ends_with("value=\"•••\" [e1234]"), "{line}");
     }
 
     #[test]

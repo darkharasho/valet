@@ -678,3 +678,42 @@ async fn mark_filled_before_first_snapshot_still_masks() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn mark_after_navigation_stays_masked_across_snapshots() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![
+        ("/a", "<html><body><input aria-label=\"Name\" value=\"plainvalue\"></body></html>".into()),
+        ("/b", "<html><body><input aria-label=\"Name\" value=\"othervalue\"></body></html>".into()),
+    ])
+    .await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-nav-mark", &format!("{base}/a")).await?;
+        pool.snapshot("t1").await?;
+        // A navigation the page makes on its own: the watcher clears the
+        // refs and no snapshot is taken afterwards.
+        let h = pool.tab_handle("t1").await?;
+        let ss = Some(h.session.as_str());
+        h.cdp.call(ss, "Page.navigate", json!({ "url": format!("{base}/b") })).await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let doc = h.cdp.call(ss, "DOM.getDocument", json!({ "depth": 0 })).await?;
+        let q = h
+            .cdp
+            .call(ss, "DOM.querySelector", json!({ "nodeId": doc["root"]["nodeId"], "selector": "input" }))
+            .await?;
+        let d = h.cdp.call(ss, "DOM.describeNode", json!({ "nodeId": q["nodeId"] })).await?;
+        pool.mark_filled("t1", d["node"]["backendNodeId"].as_i64().unwrap());
+        for i in 0..3 {
+            let s = pool.snapshot("t1").await?;
+            assert!(s.text.contains("value=\"•••\"") && !s.text.contains("othervalue"), "snapshot {i}: {}", s.text);
+        }
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

@@ -429,7 +429,7 @@ async fn act_type_tolerates_wrapper_focus() {
         vec![(
             "/a",
             "<html><body><div role=\"combobox\" tabindex=\"0\" aria-label=\"Box\" \
-             onfocus=\"this.querySelector('input').focus()\"><input aria-label=\"Inner\"></div></body></html>"
+             onfocus=\"this.querySelector('input').focus()\"><input aria-label=\"Inner\" value=\"old\"></div></body></html>"
                 .into()
         )]
     );
@@ -439,7 +439,7 @@ async fn act_type_tolerates_wrapper_focus() {
         let w = find_ref(&s.text, "combobox \"Box\"");
         act(&pool, "t1", &w, Action::Type, Some("hello")).await?;
         let s = pool.snapshot("t1").await?;
-        assert!(s.text.contains("hello"), "{}", s.text);
+        assert!(s.text.contains("value=\"hello\""), "{}", s.text);
         Ok(())
     }
     .await;

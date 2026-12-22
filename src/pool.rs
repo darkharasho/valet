@@ -161,6 +161,12 @@ struct Tab {
 
 impl Tab {
     /// Forget every ref; the counter is kept so names are never reissued.
+    /// A new document: nothing filled carries over.
+    fn reset_filled(&mut self) {
+        self.filled.clear();
+        self.filled_loader.clear();
+    }
+
     fn invalidate(&mut self) {
         self.refs.clear();
         self.refs_url.clear();
@@ -418,7 +424,7 @@ impl BrowserPool {
                         let Some(state) = weak.upgrade() else { break };
                         if let Some(tab) = state.inner.lock().unwrap().tabs.get_mut(&tab_id) {
                             tab.invalidate();
-                            tab.filled.clear();
+                            tab.reset_filled();
                         }
                         continue;
                     }
@@ -471,7 +477,7 @@ impl BrowserPool {
                         // snapshot was already taken of this very document.
                         Some(l) if tab.doc_loader != l => {
                             tab.invalidate();
-                            tab.filled.clear();
+                            tab.reset_filled();
                         }
                         Some(_) => {}
                         None if tab.refs_url != url => tab.invalidate(),
@@ -557,7 +563,7 @@ impl BrowserPool {
     fn reset_doc(&self, tab: &str) {
         if let Some(t) = self.state.inner.lock().unwrap().tabs.get_mut(tab) {
             t.invalidate();
-            t.filled.clear();
+            t.reset_filled();
         }
     }
 
