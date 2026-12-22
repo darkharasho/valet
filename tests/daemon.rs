@@ -197,6 +197,48 @@ async fn audit_has_login_without_secrets() {
     }
 }
 
+const PW_PAGE: &str = "<html><body><h1>Enter your password</h1><form id=f>\
+<input type=password name=pw aria-label=Password><button type=submit>Next</button></form>\
+<script>f.onsubmit=e=>{e.preventDefault();location.href='/code'}</script></body></html>";
+const CODE_PAGE: &str = "<html><body><h1>2-Step Verification</h1><form id=f>\
+<input name=code autocomplete=one-time-code inputmode=numeric aria-label=Code><button type=submit>Verify</button></form>\
+</body></html>";
+
+#[tokio::test]
+async fn audit_keeps_steps_when_op_fails_after_typing() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("login-opfail-client");
+    let base = common::serve_html(vec![("/pw", PW_PAGE.into()), ("/code", CODE_PAGE.into())]).await;
+    let rig = OpRig::new(&[("i1", "Opfail site", base.clone())]);
+    std::fs::write(rig.dir.path().join("otp_err"), "[ERROR] connection reset by peer").unwrap();
+    let d = start_with_rig(&rig).await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        let info = c.call("open", json!({"profile": "daemon-login-opfail", "url": format!("{base}/pw")})).await?;
+        let tab = info["tab"].as_str().unwrap().to_string();
+        let res = c.call("login", json!({"tab": tab})).await?;
+        assert_eq!(res["status"], "needs_human", "{res}");
+        assert_eq!(res["steps"], json!(["password"]), "{res}");
+        c.call("close", json!({"tab": tab})).await?;
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+    let audit = audit_text();
+    let line = audit
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["method"] == "login" && v["item"] == "Opfail site")
+        .expect("login audit line");
+    assert_eq!(line["ok"], true, "{line}");
+    assert_eq!(line["status"], "needs_human", "{line}");
+    assert_eq!(line["steps"], json!(["password"]), "{line}");
+    assert!(!audit.contains(OP_PW), "audit leaked the password");
+}
+
 #[tokio::test]
 async fn op_check_lists_items_and_warns() {
     let token = new_client("opcheck-client");

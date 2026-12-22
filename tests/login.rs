@@ -960,3 +960,65 @@ async fn verify_page_after_password_is_not_a_rejection() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn op_failure_after_typing_keeps_steps() {
+    let (base, pool, p) = setup!("login-otpfail");
+    let rig = Rig::one(&base);
+    std::fs::write(rig.path("otp_err"), "[ERROR] connection reset by peer").unwrap();
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/email")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["username", "password"]);
+        assert_eq!(
+            res.reason.as_deref(),
+            Some("1Password didn't answer ([ERROR] connection reset by peer)")
+        );
+        assert_no_secret("result", &serde_json::to_string(&res)?);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn overall_deadline_needs_human() {
+    let (base, pool, p) = setup!("login-deadline");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/broken")).await?;
+        let started = std::time::Instant::now();
+        let res = rig.login().with_deadline(std::time::Duration::from_secs(3)).login(&pool, "t1", None).await?;
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "{:?}", started.elapsed());
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("sign-in took too long"));
+        assert_eq!(steps(&res), ["username", "password"]);
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn named_item_with_duplicate_title_is_no_match() {
+    let (base, pool, p) = setup!("login-twins");
+    let rig = Rig::new(&[("a1", "Twin", base.clone()), ("b1", "Twin", base.clone())]);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", Some("Twin")).await?;
+        assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(reason.contains("2 items named \"Twin\""), "{reason}");
+        assert_eq!(res.candidates, ["Twin", "Twin"]);
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

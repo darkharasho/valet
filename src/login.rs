@@ -32,6 +32,8 @@ const SETTLE_MAX: Duration = Duration::from_secs(10);
 const QUIET_FOR: Duration = Duration::from_millis(500);
 const QUIET_MAX: Duration = Duration::from_secs(5);
 const REASON_MAX: usize = 120;
+/// The longest the sign-in loop of one call may run.
+const DEADLINE: Duration = Duration::from_secs(120);
 /// A main heading containing one of these (case-insensitive) is an error.
 const ERROR_WORDS: [&str; 10] =
     ["couldn't", "can't", "wrong", "incorrect", "try again", "too many", "unusual", "verify", "blocked", "denied"];
@@ -536,6 +538,20 @@ fn reason_from(heading: &str, held: &Held, fallback: &str) -> String {
     out
 }
 
+/// A 1Password call failed. Before anything was typed that is an error
+/// for the caller; after, the steps taken so far are kept and the call
+/// ends as needs_human with the (scrubbed) reason.
+fn op_failed(e: anyhow::Error, typed: bool, held: &Held, out: &mut LoginResult) -> Result<()> {
+    if !typed {
+        return Err(e);
+    }
+    let msg = e.to_string();
+    let msg = msg.strip_prefix("onepassword_unavailable:").unwrap_or(&msg).trim();
+    out.status = LoginStatus::NeedsHuman;
+    out.reason = Some(format!("1Password didn't answer ({})", reason_from(msg, held, "no reason given")));
+    Ok(())
+}
+
 fn rfc3339(t: std::time::SystemTime) -> String {
     crate::audit::format_rfc3339(t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
 }
@@ -544,6 +560,7 @@ pub struct Login {
     op: Op,
     cooldowns: Mutex<Cooldowns>,
     loopback_http: bool,
+    deadline: Duration,
 }
 
 /// Document loader, URL and fields of the last submit.
@@ -560,7 +577,14 @@ enum Submitted {
 
 impl Login {
     pub fn new(op: Op, loopback_http: bool) -> Self {
-        Self { op, cooldowns: Mutex::new(Cooldowns::new(COOLDOWN)), loopback_http }
+        Self { op, cooldowns: Mutex::new(Cooldowns::new(COOLDOWN)), loopback_http, deadline: DEADLINE }
+    }
+
+    /// Tests: a shorter overall deadline for the sign-in loop.
+    #[doc(hidden)]
+    pub fn with_deadline(mut self, d: Duration) -> Self {
+        self.deadline = d;
+        self
     }
 
     /// Every item in the vault, with a warning for bare-parent websites.
@@ -633,7 +657,22 @@ impl Login {
 
         let mut held = Held::default();
         let mut unsent = Unsent::default();
-        let r = self.steps(pool, tab, h, &item, &host, &mut held, &mut unsent, &mut out).await;
+        // The loop never runs past the deadline (a page whose fields keep
+        // flapping could otherwise hold the tab for minutes). The item and
+        // token lookups above have their own timeouts.
+        let r = match tokio::time::timeout(
+            self.deadline,
+            self.steps(pool, tab, h, &item, &host, &mut held, &mut unsent, &mut out),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                out.status = LoginStatus::NeedsHuman;
+                out.reason = Some("sign-in took too long".into());
+                Ok(())
+            }
+        };
         // Secrets are wiped as `held` drops; the result never holds one.
         drop(held);
         // Not signed in: take back anything typed that wasn't submitted.
@@ -830,7 +869,10 @@ impl Login {
             // anything is typed.
             let wants = |k: Kind| fields.iter().any(|(fk, _)| *fk == k);
             if (wants(Kind::Username) || wants(Kind::Password)) && held.creds.is_none() {
-                held.creds = Some(self.op.credentials(&item.id).await?);
+                match self.op.credentials(&item.id).await {
+                    Ok(c) => held.creds = Some(c),
+                    Err(e) => return op_failed(e, !typed.is_empty(), held, out),
+                }
             }
             let creds = held.creds.as_ref();
             if wants(Kind::Username) && creds.and_then(|c| c.username.as_ref()).is_none() {
@@ -843,7 +885,10 @@ impl Login {
             }
             if wants(Kind::Otp) {
                 // Fetched only now: codes expire.
-                held.otp = self.op.otp(&item.id).await?;
+                held.otp = match self.op.otp(&item.id).await {
+                    Ok(o) => o,
+                    Err(e) => return op_failed(e, !typed.is_empty(), held, out),
+                };
                 if held.otp.is_none() {
                     human(out, format!("{} has no one-time code", item.title));
                     return Ok(());

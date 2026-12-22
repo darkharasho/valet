@@ -21,6 +21,7 @@ if [ "$1 $2" = "item get" ]; then
   id="$3"
   case " $* " in
     *" --otp "*)
+      if [ -f "$d/otp_err" ]; then cat "$d/otp_err" >&2; exit 1; fi
       [ -f "$d/otp-$id" ] || { echo "no OTP" >&2; exit 1; }
       cat "$d/otp-$id"; exit 0 ;;
     *" --reveal "*)
