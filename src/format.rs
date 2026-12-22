@@ -52,10 +52,64 @@ pub fn act_lines(r: &Value) -> Vec<String> {
     lines
 }
 
+/// Output lines of a `login` result: the status, then steps and candidates.
+pub fn login_lines(r: &Value) -> Vec<String> {
+    let status = s(&r["status"]);
+    let mut lines = vec![match r["reason"].as_str() {
+        Some(reason) => format!("{status}: {reason}"),
+        None => status.to_owned(),
+    }];
+    if let Some(item) = r["item"].as_str() {
+        lines.push(format!("item: {item}"));
+    }
+    let list = |key: &str| -> Option<String> {
+        let all: Vec<&str> = r[key].as_array()?.iter().filter_map(Value::as_str).collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    };
+    if let Some(steps) = list("steps") {
+        lines.push(format!("steps: {steps}"));
+    }
+    if let Some(c) = list("candidates") {
+        lines.push(format!("candidates: {c}"));
+    }
+    lines
+}
+
+/// Output lines of an `op_check` result: one line per item, then its warning.
+pub fn op_check_lines(r: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for i in r["items"].as_array().into_iter().flatten() {
+        let hosts: Vec<&str> = i["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        lines.push(format!("{}  {}", s(&i["title"]), hosts.join(", ")));
+        if let Some(w) = i["warning"].as_str() {
+            lines.push(format!("warning: {w}"));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn login_lines_for_each_status() {
+        let ok = json!({"status": "logged_in", "item": "Google dev", "steps": ["username", "password"]});
+        assert_eq!(login_lines(&ok), ["logged_in", "item: Google dev", "steps: username, password"]);
+        let nh = json!({"status": "needs_human", "reason": "push prompt", "item": "G", "steps": ["username"]});
+        assert_eq!(login_lines(&nh), ["needs_human: push prompt", "item: G", "steps: username"]);
+        let nm = json!({"status": "no_match", "reason": "2 items match", "steps": [], "candidates": ["A", "B"]});
+        assert_eq!(login_lines(&nm), ["no_match: 2 items match", "candidates: A, B"]);
+    }
+
+    #[test]
+    fn op_check_lists_hosts_and_warnings() {
+        let r = json!({"vault": "V", "items": [
+            {"title": "G", "hosts": ["accounts.google.com", "google.com"], "warning": "add accounts.google.com"},
+            {"title": "H", "hosts": []}]});
+        assert_eq!(op_check_lines(&r), ["G  accounts.google.com, google.com", "warning: add accounts.google.com", "H  "]);
+    }
 
     #[test]
     fn act_lists_every_dialog() {

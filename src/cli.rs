@@ -27,12 +27,32 @@ pub enum Remote {
     },
     /// Save a PNG screenshot of a tab.
     Screenshot { tab: String, out: PathBuf },
+    /// Sign a tab in with the matching 1Password login.
+    Login {
+        tab: String,
+        /// Item title, when more than one item matches.
+        #[arg(long)]
+        item: Option<String>,
+    },
+    /// 1Password checks (no secrets are printed).
+    Op {
+        #[command(subcommand)]
+        cmd: OpCmd,
+    },
     /// Close a tab.
     Close { tab: String },
     /// List open tabs.
     Tabs,
     /// Stop the daemon.
     Stop,
+}
+
+#[derive(Subcommand)]
+pub enum OpCmd {
+    /// List the vault's items and the hosts each may sign in on; prompts for approval once.
+    Check,
+    /// Clear an item's cooldown after a rejected password, once the owner has fixed it.
+    Reset { title: String },
 }
 
 /// Run one command; returns the process exit code.
@@ -69,6 +89,15 @@ async fn go(cmd: Remote, json_out: bool, token: String) -> Result<()> {
             ("act", p)
         }
         Remote::Screenshot { tab, .. } => ("screenshot", json!({"tab": tab})),
+        Remote::Login { tab, item } => {
+            let mut p = json!({"tab": tab});
+            if let Some(i) = item {
+                p["item"] = json!(i);
+            }
+            ("login", p)
+        }
+        Remote::Op { cmd: OpCmd::Check } => ("op_check", json!({})),
+        Remote::Op { cmd: OpCmd::Reset { title } } => ("op_reset", json!({"title": title})),
         Remote::Close { tab } => ("close", json!({"tab": tab})),
         Remote::Tabs => ("tabs", json!({})),
         Remote::Stop => ("shutdown", json!({})),
@@ -108,6 +137,12 @@ fn print_plain(cmd: &Remote, r: &Value) {
             }
         }
         Remote::Act { .. } => format::act_lines(r).iter().for_each(|l| println!("{l}")),
+        Remote::Login { .. } => format::login_lines(r).iter().for_each(|l| println!("{l}")),
+        Remote::Op { cmd: OpCmd::Check } => format::op_check_lines(r).iter().for_each(|l| println!("{l}")),
+        Remote::Op { cmd: OpCmd::Reset { title } } => {
+            let done = r["reset"].as_bool() == Some(true);
+            println!("{}: {title}", if done { "reset" } else { "not cooling down" });
+        }
         Remote::Screenshot { out, .. } => println!("{}", out.display()),
         Remote::Close { .. } | Remote::Stop => {}
     }

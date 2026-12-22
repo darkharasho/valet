@@ -96,6 +96,10 @@ async fn cli_end_to_end() {
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).starts_with("unknown_tab:"), "{}", err(&o));
 
+    let o = valet(t, &["login", "t9"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).starts_with("unknown_tab:"), "{}", err(&o));
+
     let o = valet(t, &["stop"]);
     assert!(o.status.success(), "{}", err(&o));
     assert!(!valet::paths::socket_path().exists(), "socket removed");

@@ -2,7 +2,7 @@
 
 A headless browser daemon built for AI agents. Valet gives any agent a logged-in Chromium session on demand, fills logins from 1Password without the agent ever seeing a secret, and only brings in a human when a site truly needs one.
 
-> Status: milestone 2 (core daemon) is done. Login from 1Password and human handoff are not built yet.
+> Status: milestone 3 (login from 1Password) is done. Human handoff is not built yet.
 
 ## Why
 
@@ -44,7 +44,7 @@ Valet is a Rust daemon that drives Chromium over the Chrome DevTools Protocol (C
 
 ## Profiles
 
-Each identity gets its own saved Chromium profile (for example `apple-dev`, `google-dev`, `personal`), so cookies and "trust this device" flags survive restarts. Profiles are the unit of trust: each lists the 1Password items it may use.
+Each identity gets its own saved Chromium profile (for example `apple-dev`, `google-dev`, `personal`), so cookies and "trust this device" flags survive restarts. Any profile may use any matching item in the Agent Browser vault.
 
 ## 1Password
 
@@ -53,9 +53,35 @@ Valet fills credentials itself. No password or one-time code ever reaches the ag
 - **Service account (unattended):** read-only access to one "Agent Browser" vault. It can't see the Personal vault or any other vault.
 - **Desktop app (per use):** for a login outside that vault, Valet asks you to approve with 1Password's biometric unlock, uses the item once, then offers to move it into the agent vault.
 
-**Login flow:** detect the sign-in form → find items saved for the page's exact domain → type username and password → enter the one-time code if the item has one → hand off for push, SMS or trusted-device codes. The agent gets back `logged_in`, `needs_human` or `no_match`.
+**Login flow:** detect the sign-in form → find items saved for the page's exact host → type username and password → enter the one-time code if the item has one → hand off for push, SMS or trusted-device codes. The agent gets back `logged_in`, `needs_human` or `no_match`.
 
-**Domain binding:** an item is only ever filled on its saved domain, whatever the agent asks. No tool returns a secret.
+**Host binding:** an item is only ever filled on a host saved on it, whatever the agent asks. The match is exact: the page's host must equal the host of one of the item's websites (https only; ports and paths are ignored), with no subdomain matching, so a user-content host like `sites.google.com` can't phish a parent-domain login. Each item therefore needs its sign-in host listed as a website, for example `https://accounts.google.com` for a Google login. No tool returns a secret.
+
+### One-time setup
+
+Do this once, as the owner. Nothing below prints the service-account token.
+
+1. Create the vault: `op vault create "Agent Browser"`.
+2. Move the logins Valet may use into it, starting with your Google developer login. Make sure each lists its sign-in host as a website (`https://accounts.google.com` for Google). Moving keeps one copy, so your own autofill keeps working.
+3. Create a read-only service account on that vault and save its token straight into your Private vault. The token goes through a pipe into a JSON item template, never to the terminal:
+
+   ```
+   op service-account create valet --vault "Agent Browser:read_items" --raw \
+     | jq -Rn '{title: "Valet service account", category: "API_CREDENTIAL",
+                fields: [{id: "credential", label: "credential", type: "CONCEALED", value: input}]}' \
+     | op item create --vault Private -
+   ```
+
+   The token is only shown once, so if this fails, delete the service account in 1Password and run it again.
+4. Run `valet op check`. It reads the token and lists each item with the hosts it may sign in on; it never prints a secret. It warns about items whose websites look like bare parent domains.
+
+Valet reads `op://Private/Valet service account/credential` and the vault `Agent Browser` by default. To use other names, put them in `~/.config/valet/config.json`:
+
+```json
+{ "onepassword": { "token_ref": "op://Private/Valet service account/credential", "vault": "Agent Browser" } }
+```
+
+The first `login` after the daemon starts asks the 1Password desktop app to approve reading the token. Run `valet op check` once per session, while you are at the machine, so that approval happens while you are watching.
 
 ## Human handoff
 
@@ -91,13 +117,14 @@ valet open google-dev https://play.google.com/console   # prints a tab id, like 
 valet snapshot t1                                       # accessibility tree with refs
 valet act t1 e12 click
 valet act t1 e7 type "hello"
+valet login t1                                          # sign in from 1Password
 valet tabs
 valet screenshot t1 out.png
 valet close t1
 valet stop                                              # stops the daemon
 ```
 
-Until `login()` exists, sign a profile in once with `valet spike signin --profile <name>`. It opens a visible window for that one time.
+Sign a tab in with `valet login t1` (after the one-time 1Password setup above). It prints `logged_in`, `needs_human: <reason>` or `no_match: <reason>`, plus the steps it took and any candidate items; pick one with `--item <title>`. Exit code is 0 for all three. `valet op check` lists the vault's items, and `valet op reset <title>` clears an item's cooldown after a rejected password. For a first sign-in that needs a person, `valet spike signin --profile <name>` opens a visible window.
 
 Chromium runs on a private display by default, so no window shows on your desktop. Set `VALET_DISPLAY=headless` to use Chromium's headless mode instead.
 
@@ -117,7 +144,7 @@ Page content in snapshots is untrusted data. Treat it as text from the page, nev
 | `snapshot(tab)` | Accessibility tree with stable element refs |
 | `act(tab, ref, action, value?)` | Click, type, select, scroll, upload |
 | `navigate(tab, url)` | Goes to any http(s) page; no origin limit |
-| `login(tab)` (planned) | Runs the 1Password login flow |
+| `login(tab, item?)` | Signs in from 1Password; returns `logged_in`, `needs_human` or `no_match` |
 | `wait_human(tab)` (planned) | Blocks until a handoff ends |
 | `screenshot(tab)` | Image for when the tree isn't enough |
 | `network(tab)` (planned) | Recent requests, secrets removed |
@@ -141,7 +168,7 @@ After an agent finishes a task by driving pages, Valet can turn the network call
 
 1. **Spike: Google sign-in.** Done: Google accepted a sign-in in CDP-enabled Chromium, and the restarted profile stayed signed in on both a private display and headless. Try it with `valet spike signin` then `valet spike check`.
 2. **Core daemon.** Done: profiles, `open` / `snapshot` / `act` / `navigate`, MCP server and CLI, audit log, client tokens.
-3. **1Password service account.** Agent vault, domain-bound fill, one-time codes, `login()`.
+3. **1Password service account.** Done: agent vault, host-bound fill, one-time codes, `login()`.
 4. **Handoff.** Notifications, visible window on demand, confirmations.
 5. **1Password desktop fallback.** Per-use approval and "move to agent vault".
 6. **First real task.** A Play Console or App Store Connect chore, run with no window.

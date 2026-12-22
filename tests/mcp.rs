@@ -113,7 +113,11 @@ fn initialize_and_list() {
     let tools = r["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["act", "close", "navigate", "open", "screenshot", "snapshot", "tabs"]);
+    assert_eq!(names, ["act", "close", "login", "navigate", "open", "screenshot", "snapshot", "tabs"]);
+    assert_eq!(names.len(), 8, "op_check and op_reset are CLI only");
+    let login = tools.iter().find(|t| t["name"] == "login").unwrap();
+    assert_eq!(login["inputSchema"]["required"], json!(["tab"]));
+    assert!(login["inputSchema"]["properties"]["item"].is_object());
     let act = tools.iter().find(|t| t["name"] == "act").unwrap();
     assert_eq!(act["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().len(), 5);
     // Without a token, calls are tool errors.

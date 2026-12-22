@@ -29,6 +29,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
         {"name":"close","description":"Close a tab when you are done with it.",
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
+        {"name":"login","description":"Sign the tab in with the matching login from the owner's 1Password. Returns logged_in, needs_human (tell the owner why) or no_match (pick one of candidates with item). Never returns secrets.",
+         "inputSchema":{"type":"object","properties":{"tab":tab,"item":{"type":"string","description":"Item title, only to choose between candidates."}},"required":["tab"]}},
         {"name":"tabs","description":"List open tabs with their ids, URLs and titles.",
          "inputSchema":{"type":"object","properties":{}}}
     ])
@@ -56,6 +58,7 @@ fn render(tool: &str, r: &Value) -> Value {
             text_result(t, false)
         }
         "act" => text_result(format::act_lines(r).join("\n"), false),
+        "login" => text_result(format::login_lines(r).join("\n"), false),
         "close" => text_result("closed", false),
         _ => text_result(r.to_string(), false),
     }
@@ -89,7 +92,7 @@ impl Server {
 
     pub async fn call_tool(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
-        if !["open", "snapshot", "act", "navigate", "screenshot", "close", "tabs"].contains(&name) {
+        if !["open", "snapshot", "act", "navigate", "screenshot", "close", "tabs", "login"].contains(&name) {
             return text_result(format!("unknown_tool: {name}"), true);
         }
         let Some(token) = self.token.clone() else {
