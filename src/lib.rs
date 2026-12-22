@@ -14,3 +14,4 @@ pub mod format;
 pub mod mcp;
 pub mod config;
 pub mod onepassword;
+pub mod login;

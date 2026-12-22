@@ -80,7 +80,7 @@ pub fn now_rfc3339() -> String {
     format_rfc3339(secs)
 }
 
-fn format_rfc3339(secs: u64) -> String {
+pub(crate) fn format_rfc3339(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     // Civil-from-days (Howard Hinnant).

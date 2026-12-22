@@ -1,0 +1,498 @@
+//! The login loop against served pages and a fake `op`. Headless only;
+//! never the owner's real 1Password.
+mod common;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use valet::chrome::Display;
+use valet::config::OpConfig;
+use valet::login::{Login, LoginResult, LoginStatus};
+use valet::onepassword::Op;
+use valet::pool::BrowserPool;
+
+const TOKEN: &str = "ops_loginfixturetoken";
+const USER: &str = "dev-fixture@example.com";
+const PW: &str = "hunter2-fixture-pw";
+const OTP: &str = "735190";
+
+/// Shared page script: count events in sessionStorage (per origin, per tab).
+const JS: &str = "<script>function bump(k){sessionStorage[k]=(+sessionStorage[k]||0)+1}</script>";
+
+fn page(body: &str) -> String {
+    format!("<html><head>{JS}</head><body>{body}</body></html>")
+}
+
+fn pages() -> Vec<(&'static str, String)> {
+    vec![
+        ("/home", page("<h1>Welcome</h1><p>You are signed in.</p>")),
+        (
+            "/one",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('pw');location.href='/home'}</script>",
+            ),
+        ),
+        (
+            "/email",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('user');location.href='/password'}</script>",
+            ),
+        ),
+        (
+            "/password",
+            page(
+                "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('pw');location.href='/code'}</script>",
+            ),
+        ),
+        (
+            "/code",
+            page(
+                "<h1>2-Step Verification</h1><form id=f><input name=code autocomplete=one-time-code inputmode=numeric aria-label=Code>\
+                 <button type=submit>Verify</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('code');location.href='/home'}</script>",
+            ),
+        ),
+        (
+            "/reject",
+            page(
+                "<h1 id=h>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>if(sessionStorage.rej)h.textContent='Wrong password. Try again';\
+                 f.onsubmit=e=>{e.preventDefault();bump('rej');location.reload()}</script>",
+            ),
+        ),
+        (
+            "/push",
+            page(
+                "<h1 id=h>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('push');\
+                 for(const i of f.elements)i.disabled=true;h.textContent='Check your phone'}</script>",
+            ),
+        ),
+        (
+            "/decoy",
+            page(
+                "<h1>Sign in</h1><form id=f><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=decoy style=\"display:none\">\
+                 <input type=password name=pw aria-label=Password><button type=submit>Sign in</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();\
+                 sessionStorage.decoy=String(f.decoy.value.length);sessionStorage.pwlen=String(f.pw.value.length);\
+                 location.href='/home'}</script>",
+            ),
+        ),
+        (
+            "/click",
+            page(
+                "<h1>Sign in</h1><div><input type=email name=email autocomplete=username aria-label=Email>\
+                 <input type=password name=pw aria-label=Password>\
+                 <button id=go>Sign in</button></div>\
+                 <script>go.onclick=()=>{bump('clk');location.href='/home'}</script>",
+            ),
+        ),
+        (
+            "/hop",
+            page(
+                "<h1>Enter your password</h1><form id=f><input type=password name=pw aria-label=Password>\
+                 <button type=submit>Next</button></form>\
+                 <script>f.onsubmit=e=>{e.preventDefault();bump('pw');\
+                 location.href='http://localhost:'+location.port+'/code'}</script>",
+            ),
+        ),
+    ]
+}
+
+/// A fake `op` in its own temp dir.
+struct Rig {
+    dir: TempDir,
+    bin: PathBuf,
+}
+
+/// (id, title, website)
+type ItemSpec<'a> = (&'a str, &'a str, String);
+
+impl Rig {
+    fn new(items: &[ItemSpec]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let bin = p.join("fake-op");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-op"), &bin).unwrap();
+        std::fs::write(p.join("token"), TOKEN).unwrap();
+        let list: Vec<_> = items
+            .iter()
+            .map(|(id, title, url)| json!({ "id": id, "title": title, "urls": [{ "href": url, "primary": true }] }))
+            .collect();
+        std::fs::write(p.join("items.json"), serde_json::to_string(&list).unwrap()).unwrap();
+        for (id, title, url) in items {
+            let item = json!({ "id": id, "title": title, "urls": [{ "href": url }], "fields": [
+                { "id": "username", "type": "STRING", "purpose": "USERNAME", "value": USER },
+                { "id": "password", "type": "CONCEALED", "purpose": "PASSWORD", "value": PW },
+            ]});
+            std::fs::write(p.join(format!("item-{id}.json")), item.to_string()).unwrap();
+            std::fs::write(p.join(format!("otp-{id}")), format!("{OTP}\n")).unwrap();
+        }
+        Rig { dir, bin }
+    }
+    fn one(base: &str) -> Self {
+        Self::new(&[("i1", "Test site", base.to_owned())])
+    }
+    fn path(&self, f: &str) -> PathBuf {
+        self.dir.path().join(f)
+    }
+    fn login(&self) -> Login {
+        let op = Op::new_with_binary(OpConfig::default(), self.bin.clone())
+            .with_env("FAKE_OP_DIR", self.dir.path().to_str().unwrap())
+            .with_env("FAKE_OP_LOG", self.path("log").to_str().unwrap());
+        Login::new(op, true)
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.path("log")).unwrap_or_default()
+    }
+    fn count(&self, needle: &str) -> usize {
+        self.log().lines().filter(|l| l.contains(needle)).count()
+    }
+}
+
+macro_rules! setup {
+    ($profile:expr) => {{
+        if common::chrome_or_skip().is_none() {
+            return;
+        }
+        common::test_home();
+        let base = common::serve_html(pages()).await;
+        let pool = BrowserPool::new(Display::Headless);
+        (base, pool, $profile)
+    }};
+}
+
+async fn eval(pool: &BrowserPool, tab: &str, expr: &str) -> String {
+    let h = pool.tab_handle(tab).await.unwrap();
+    let v = h
+        .cdp
+        .call(Some(&h.session), "Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }))
+        .await
+        .unwrap();
+    match &v["result"]["value"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        o => o.to_string(),
+    }
+}
+
+fn steps(r: &LoginResult) -> Vec<&str> {
+    r.steps.iter().map(String::as_str).collect()
+}
+
+fn assert_no_secret(what: &str, text: &str) {
+    assert!(!text.contains(PW), "{what} has the password:\n{text}");
+    assert!(!text.contains(OTP), "{what} has the code:\n{text}");
+    assert!(!text.contains(TOKEN), "{what} has the token:\n{text}");
+    assert!(!text.contains(USER), "{what} has the username:\n{text}");
+}
+
+#[tokio::test]
+async fn one_page_login() {
+    let (base, pool, p) = setup!("login-one");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["username", "password"]);
+        assert_eq!(res.item.as_deref(), Some("Test site"));
+        assert_eq!(eval(&pool, "t1", "document.querySelector('h1').textContent").await, "Welcome");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pw").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn three_step_login_with_otp() {
+    let (base, pool, p) = setup!("login-three");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/email")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["username", "password", "otp"]);
+        assert_eq!(rig.count("--otp"), 1, "{}", rig.log());
+        assert_eq!(eval(&pool, "t1", "location.pathname").await, "/home");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn already_signed_in() {
+    let (base, pool, p) = setup!("login-already");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/home")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert!(res.steps.is_empty());
+        assert_eq!(res.reason.as_deref(), Some("no sign-in form on this page"));
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_password_cools_down() {
+    let (base, pool, p) = setup!("login-reject");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/reject")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert!(reason.contains("rejected"), "{reason}");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.rej").await, "1");
+
+        let res = login.login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert!(reason.contains("Test site was rejected at "), "{reason}");
+        assert!(reason.ends_with("; check it in 1Password"), "{reason}");
+        assert!(res.steps.is_empty());
+        assert_eq!(eval(&pool, "t1", "sessionStorage.rej").await, "1");
+
+        assert!(login.reset("Test site"));
+        assert!(!login.reset("Test site"));
+        let res = login.login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(eval(&pool, "t1", "sessionStorage.rej").await, "2");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn push_prompt_needs_human() {
+    let (base, pool, p) = setup!("login-push");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/push")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert!(reason.contains("Check your phone"), "{reason}");
+        assert_eq!(steps(&res), ["username", "password"]);
+        // Submitted once, by Enter; the button was not clicked as well.
+        assert_eq!(eval(&pool, "t1", "sessionStorage.push").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn lookalike_host_gets_nothing() {
+    let (base, pool, p) = setup!("login-lookalike");
+    let port = base.rsplit(':').next().unwrap().to_owned();
+    let rig = Rig::new(&[("i1", "Test site", format!("http://localhost:{port}"))]);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        assert!(res.item.is_none() && res.steps.is_empty());
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=pw]').value").await, "");
+        // A named item must match the page too.
+        let res = rig.login().login(&pool, "t1", Some("Test site")).await?;
+        assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn host_change_mid_login_stops() {
+    let (base, pool, p) = setup!("login-hop");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/hop")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        let reason = res.reason.clone().unwrap_or_default();
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert!(reason.contains("page left 127.0.0.1"), "{reason}");
+        assert_eq!(steps(&res), ["password"]);
+        assert_eq!(rig.count("--otp"), 0, "{}", rig.log());
+        assert_eq!(eval(&pool, "t1", "location.hostname").await, "localhost");
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=code]').value").await, "");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.code || ''").await, "");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn decoy_not_filled() {
+    let (base, pool, p) = setup!("login-decoy");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/decoy")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(eval(&pool, "t1", "sessionStorage.decoy").await, "0");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pwlen").await, PW.len().to_string());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn two_matches_lists_candidates() {
+    let (base, pool, p) = setup!("login-two");
+    let rig = Rig::new(&[("a1", "Account A", base.clone()), ("b1", "Account B", format!("{base}/other"))]);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        let mut c = res.candidates.clone();
+        c.sort();
+        assert_eq!(c, ["Account A", "Account B"]);
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        let v = serde_json::to_value(&res)?;
+        assert_eq!(v["status"], "no_match");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn named_item_used() {
+    let (base, pool, p) = setup!("login-named");
+    let rig = Rig::new(&[("a1", "Account A", base.clone()), ("b1", "Account B", base.clone())]);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", Some("Account B")).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.item.as_deref(), Some("Account B"));
+        assert_eq!(rig.count("item get b1"), 1, "{}", rig.log());
+        assert_eq!(rig.count("item get a1"), 0, "{}", rig.log());
+        let v = serde_json::to_value(&res)?;
+        assert!(v.get("candidates").is_none(), "{v}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn missing_password_needs_human() {
+    let (base, pool, p) = setup!("login-nopw");
+    let rig = Rig::one(&base);
+    let item = json!({ "id": "i1", "title": "Test site", "fields": [
+        { "id": "username", "type": "STRING", "purpose": "USERNAME", "value": USER }]});
+    std::fs::write(rig.path("item-i1.json"), item.to_string()).unwrap();
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("Test site has no password"));
+        assert_eq!(eval(&pool, "t1", "document.querySelector('[name=email]').value").await, "");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn enter_ignored_clicks_submit() {
+    let (base, pool, p) = setup!("login-click");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/click")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(steps(&res), ["username", "password"]);
+        assert_eq!(eval(&pool, "t1", "sessionStorage.clk").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_logins_on_one_tab() {
+    let (base, pool, p) = setup!("login-concurrent");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/one")).await?;
+        let login = rig.login();
+        let (a, b) = tokio::join!(login.login(&pool, "t1", None), login.login(&pool, "t1", None));
+        let (a, b) = (a?, b?);
+        assert!(matches!(a.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&a)?);
+        assert!(matches!(b.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&b)?);
+        let mut n = [a.steps.len(), b.steps.len()];
+        n.sort();
+        assert_eq!(n, [0, 2]);
+        assert_eq!(eval(&pool, "t1", "sessionStorage.pw").await, "1");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn no_secret_leaks() {
+    let (base, pool, p) = setup!("login-leaks");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/email")).await?;
+        let login = rig.login();
+        let res = login.login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_no_secret("result", &serde_json::to_string(&res)?);
+        assert_no_secret("last snapshot", &pool.last_snapshot_text("t1"));
+        assert_no_secret("snapshot", &pool.snapshot("t1").await?.text);
+
+        // Filled fields that stay on the page (disabled, still holding
+        // their values) show only as •••.
+        let t = pool.open(p, &format!("{base}/push")).await?.tab;
+        let res = login.login(&pool, &t, None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        assert_eq!(eval(&pool, &t, "document.querySelector('[name=email]').value").await, USER);
+        assert_no_secret("result", &serde_json::to_string(&res)?);
+        assert_no_secret("last snapshot", &pool.last_snapshot_text(&t));
+        let s = pool.snapshot(&t).await?.text;
+        assert_no_secret("snapshot", &s);
+        assert_eq!(s.matches("value=\"•••\"").count(), 2, "{s}");
+        assert!(!rig.log().contains(PW) && !rig.log().contains(TOKEN));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
