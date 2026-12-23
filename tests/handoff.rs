@@ -32,7 +32,7 @@ struct KillGroup(Option<u32>);
 impl Drop for KillGroup {
     fn drop(&mut self) {
         if let Some(p) = self.0 {
-            let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{p}")]).status();
+            let _ = std::process::Command::new("kill").args(["-9", &p.to_string()]).status();
         }
     }
 }
@@ -189,6 +189,33 @@ async fn concurrent_waits_serialize() {
         let asked = rig.log().lines().count();
         assert_eq!(asked, 1, "the second waiter reuses the first's answer: {}", rig.log());
         assert!(!pool.shown(p));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn sequential_waits_each_ask_and_show() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("done");
+    let p = "ho-sequential";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let first = wait_human(&pool, &rig.notifier(), "t1", "Enter the 2FA code", Duration::from_secs(20)).await?;
+        let pid1 = pool.browser_pid(p);
+        let second = wait_human(&pool, &rig.notifier(), "t1", "Approve the passkey", Duration::from_secs(20)).await?;
+        assert_eq!((first.outcome.as_str(), second.outcome.as_str()), ("done", "done"));
+        let log = rig.log();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(log.contains("Approve the passkey"), "{log}");
+        assert_ne!(pool.browser_pid(p), pid1, "second call showed the window again");
         Ok(())
     }
     .await;
