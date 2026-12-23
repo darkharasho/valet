@@ -372,7 +372,7 @@ fn path_to<'a>(from: &'a Value, want: i64, out: &mut Vec<&'a Value>) -> bool {
     if from["backendNodeId"].as_i64() == Some(want) {
         return true;
     }
-    for key in ["children", "shadowRoots"] {
+    for key in ["children", "shadowRoots", "pseudoElements"] {
         for c in from[key].as_array().into_iter().flatten() {
             if path_to(c, want, out) {
                 return true;
@@ -436,9 +436,33 @@ async fn names_of(h: &TabHandle, n: &Value, deep: bool, out: &mut Vec<String>) -
     Ok(())
 }
 
+/// What a click at (x, y) would hit.
+#[derive(Debug, PartialEq, Eq)]
+struct Under {
+    hit: i64,
+    names: Vec<String>,
+    /// Set when the click lands in an embedded page we can't read.
+    opaque: Option<String>,
+}
+
+fn is_frame(n: &Value) -> bool {
+    matches!(n["localName"].as_str(), Some("iframe" | "frame" | "embed" | "object"))
+}
+
+fn attr<'a>(n: &'a Value, name: &str) -> Option<&'a str> {
+    let a: Vec<&str> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    a.chunks(2).find(|p| p.len() == 2 && p[0] == name).map(|p| p[1])
+}
+
+fn frame_label(n: &Value) -> String {
+    let src = attr(n, "src").or_else(|| attr(n, "data")).unwrap_or_default();
+    let host = url::Url::parse(src).ok().and_then(|u| u.host_str().map(str::to_owned));
+    format!("an embedded page from {}", host.unwrap_or_else(|| "another site".to_owned()))
+}
+
 /// What a click at (x, y) would hit and every name along the way from the
 /// target down to it. Fails if any of it can't be read.
-async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<(i64, Vec<String>)> {
+async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<Under> {
     let hit = hit_at(h, x, y).await?;
     let d = h
         .cdp
@@ -447,22 +471,37 @@ async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<(i64,
     let root = &d["node"];
     let mut path = Vec::new();
     let mut names = Vec::new();
+    let mut opaque = None;
     if path_to(root, hit, &mut path) {
+        // A pseudo-element (::before icon) is part of its parent element.
+        while path.len() > 1 && path.last().is_some_and(|n| n["pseudoType"].is_string()) {
+            path.pop();
+        }
         let last = path.len() - 1;
         for (i, n) in path.iter().enumerate() {
             names_of(h, n, i == last, &mut names).await?;
         }
+        let end = path[last];
+        if is_frame(end) && !end["contentDocument"].is_object() {
+            opaque = Some(frame_label(end));
+        }
     } else {
-        // Hit outside the target (a label for it): read both.
-        names_of(h, root, false, &mut names).await?;
-        let d = h
+        // Not under the target (a label for it, or a node we can't place):
+        // read the whole target, and the hit too when we can.
+        names_of(h, root, true, &mut names).await?;
+        if let Ok(d) = h
             .cdp
             .call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": hit, "depth": -1, "pierce": true }))
-            .await?;
-        names_of(h, &d["node"], true, &mut names).await?;
+            .await
+        {
+            let _ = names_of(h, &d["node"], true, &mut names).await;
+            if is_frame(&d["node"]) && !d["node"]["contentDocument"].is_object() {
+                opaque = Some(frame_label(&d["node"]));
+            }
+        }
     }
     names.retain(|n| !n.trim().is_empty());
-    Ok((hit, names))
+    Ok(Under { hit, names, opaque })
 }
 
 /// `click_node`, asking the owner first when anything the click would land
@@ -471,21 +510,25 @@ async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<(i64,
 #[doc(hidden)]
 pub async fn click_node_gated(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, confirm: Option<&Confirm>) -> Result<()> {
     let (mut x, mut y) = click_point(h, node).await?;
+    // Hover first: handlers may swap what is under the pointer, so names
+    // are read only after the pointer is there.
+    mouse(h, "mouseMoved", x, y, json!({})).await?;
     if let Some(c) = confirm {
-        let (hit, names) = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
-        if let Some(n) = names.iter().find(|n| c.is_risky(n)) {
-            require_approval(c, n, h).await?;
+        let u = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
+        let risky = u.opaque.clone().or_else(|| u.names.iter().find(|n| c.is_risky(n)).cloned());
+        if let Some(n) = risky {
+            require_approval(c, &n, h).await?;
             // The owner approved what was there; it must still be there.
             pool.verify_document(tab, h).await?;
             (x, y) = click_point(h, node).await?;
-            let (hit2, names2) = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
-            if hit2 != hit || names2 != names {
+            mouse(h, "mouseMoved", x, y, json!({})).await?;
+            let u2 = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
+            if u2 != u {
                 bail!("stale_ref: the page changed while waiting for approval; take a new snapshot");
             }
         }
     }
     pool.verify_document(tab, h).await?;
-    mouse(h, "mouseMoved", x, y, json!({})).await?;
     let b = json!({ "button": "left", "clickCount": 1 });
     mouse(h, "mousePressed", x, y, b.clone()).await?;
     mouse(h, "mouseReleased", x, y, b).await?;

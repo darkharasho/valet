@@ -679,4 +679,34 @@ mod approval {
         pool.shutdown().await;
         r.unwrap();
     }
+
+    #[tokio::test]
+    async fn pseudo_element_over_button_asks() {
+        let page = format!(
+            "<html><head><style>button.p::before{{content:'';position:absolute;left:0;top:0;width:100%;height:100%}} button.p{{position:relative;width:200px;height:60px}}</style></head><body><h1>Before</h1><div role=\"group\" tabindex=\"0\" aria-label=\"Actions\" style=\"display:inline-block\"><button class=\"p\" onclick=\"{H1}\">Publish</button></div></body></html>"
+        );
+        denied("act-pseudo", page, "group \"Actions\"", 0, "Publish on").await;
+    }
+
+    #[tokio::test]
+    async fn cross_site_iframe_asks() {
+        if common::chrome_or_skip().is_none() {
+            return;
+        }
+        common::test_home();
+        let frames = common::serve_html(vec![("/f", "<html><body><button>Harmless</button></body></html>".into())]).await;
+        let src = format!("{}/f", frames.replace("127.0.0.1", "localhost"));
+        let page = format!(
+            "<html><body><h1>Before</h1><div role=\"group\" tabindex=\"0\" aria-label=\"Actions\" style=\"display:inline-block\"><iframe src=\"{src}\" width=\"300\" height=\"100\"></iframe></div></body></html>"
+        );
+        denied("act-iframe", page, "group \"Actions\"", 500, "an embedded page from localhost").await;
+    }
+
+    #[tokio::test]
+    async fn hover_swap_asks() {
+        let page = format!(
+            "<html><body><script>function fire(){{{H1}}}</script><h1>Before</h1><div role=\"group\" tabindex=\"0\" aria-label=\"Row\" style=\"display:inline-block\" onmouseover=\"if(!this.d){{this.d=1;document.getElementById('b').outerHTML='<button style=&quot;width:200px;height:40px&quot; onclick=&quot;fire()&quot;>Delete</button>'}}\"><button id=\"b\" style=\"width:200px;height:40px\">Next</button></div></body></html>"
+        );
+        denied("act-hover", page, "group \"Row\"", 0, "Delete on").await;
+    }
 }
