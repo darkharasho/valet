@@ -735,6 +735,33 @@ mod approval {
     }
 
     #[tokio::test]
+    async fn label_for_risky_button_asks() {
+        // Clicking a harmless-looking label presses the control it labels.
+        let page = format!(
+            "<html><body><h1>Before</h1><label for=\"pub\" tabindex=\"0\">Show details</label> <button id=\"pub\" onclick=\"{H1}\">Publish app</button></body></html>"
+        );
+        denied("act-label-for", page, "Show details", 0, "Publish app on").await;
+    }
+
+    #[tokio::test]
+    async fn click_landing_on_label_for_risky_button_asks() {
+        // The agent clicks a harmless wrapper; the click lands on a label
+        // whose `for` presses a Publish button elsewhere on the page.
+        let page = format!(
+            "<html><body><h1>Before</h1><div tabindex=\"0\" aria-label=\"More\"><label for=\"pub\" style=\"display:block\">Show details</label></div><p>...</p><button id=\"pub\" aria-label=\"Go\" onclick=\"{H1}\">Publish app</button></body></html>"
+        );
+        denied("act-label-hit", page, "\"More\"", 0, "Publish app on").await;
+    }
+
+    #[tokio::test]
+    async fn label_wrapping_risky_control_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><label tabindex=\"0\">Details <input type=\"submit\" value=\"Delete account\" onclick=\"event.preventDefault();{H1}\" style=\"opacity:0;width:1px;height:1px\"></label></body></html>"
+        );
+        denied("act-label-wrap", page, "button \"Details", 0, "Delete account on").await;
+    }
+
+    #[tokio::test]
     async fn cancel_in_risky_dialog_not_asked() {
         let page = format!(
             "<html><body><h1>Before</h1><div role=\"dialog\" aria-label=\"Delete this?\"><h2>Delete this?</h2><p>This removes the project.</p><button onclick=\"{H1}\">Cancel</button></div></body></html>"

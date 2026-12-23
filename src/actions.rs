@@ -507,6 +507,28 @@ impl Flat {
         format!("an embedded page from {}", host.unwrap_or_else(|| "another site".to_owned()))
     }
 
+    /// The control a `<label>` activates when clicked: its `for` target in
+    /// the same document, else the first labelable element inside it.
+    fn label_control(&self, at @ (d, i): At) -> Option<At> {
+        if self.tag(at) != "label" {
+            return None;
+        }
+        const LABELABLE: [&str; 7] = ["button", "input", "meter", "output", "progress", "select", "textarea"];
+        if let Some(id) = self.attr(at, "for").filter(|v| !v.is_empty()) {
+            let doc = &self.docs[d];
+            return (0..doc.kind.len()).map(|j| (d, j)).find(|&n| self.kind(n) == 1 && self.attr(n, "id") == Some(id));
+        }
+        let doc = &self.docs[d];
+        let mut stack: Vec<usize> = doc.children[i].iter().rev().copied().collect();
+        while let Some(c) = stack.pop() {
+            if self.kind((d, c)) == 1 && LABELABLE.contains(&self.tag((d, c)).as_str()) {
+                return Some((d, c));
+            }
+            stack.extend(doc.children[c].iter().rev());
+        }
+        None
+    }
+
     /// An element that acts on a click itself: a click inside it means it.
     fn actionable(&self, at: At) -> bool {
         let tag = self.tag(at);
@@ -610,6 +632,10 @@ async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<Under
             // The hit and what acts on the click: their whole text; between
             // them, each element's own text.
             names_of(h, &f, n, walked == 0 || act, &mut names).await?;
+            // A click on a label presses the control it labels.
+            if let Some(c) = f.label_control(n) {
+                names_of(h, &f, c, true, &mut names).await?;
+            }
             read_target |= f.backend(n) == target;
             walked += 1;
             // Above this the click means this element: keep walking only to
