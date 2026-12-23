@@ -117,6 +117,8 @@ struct Entry {
     /// Answer passkey requests with an empty virtual authenticator (out of
     /// sight nobody can complete one; sites then offer other sign-ins).
     stub_passkeys: bool,
+    /// Launched by `show` (on the handoff display).
+    handoff: bool,
 }
 
 impl Entry {
@@ -160,6 +162,9 @@ struct Tab {
     filled_loader: String,
     /// Ref-map watcher; aborted when the tab is forgotten.
     watcher: tokio::task::JoinHandle<()>,
+    /// Main-frame URL as the watcher last saw it (kept so a tab can be
+    /// reopened after its browser is gone; see `show`).
+    url: String,
 }
 
 impl Tab {
@@ -175,6 +180,23 @@ impl Tab {
         self.refs_url.clear();
         self.doc_refs.clear();
         self.doc_loader.clear();
+    }
+}
+
+/// A tab as `show`/`hide` reopen it.
+#[derive(Clone)]
+struct Saved {
+    id: String,
+    url: String,
+    next_ref: u64,
+}
+
+/// Marks a profile as being relaunched by `show`/`hide` until dropped.
+struct Swapping<'a>(&'a Mutex<HashSet<String>>, String);
+
+impl Drop for Swapping<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
     }
 }
 
@@ -216,6 +238,14 @@ pub struct BrowserPool {
     /// One lock per profile: serializes launch and tab creation/registration.
     profile_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     state: Arc<State>,
+    /// Where `show` puts a profile's browser.
+    handoff_display: Display,
+    /// Shown profiles -> their tabs as last known, so `hide` can bring them
+    /// back even after the owner closed the window.
+    shown: Mutex<HashMap<String, Vec<Saved>>>,
+    /// Profiles `show`/`hide` are relaunching right now: their tabs point
+    /// at a browser that is going away, and must not be tombstoned.
+    swapping: Mutex<HashSet<String>>,
 }
 
 fn origin_of(url: &str) -> String {
@@ -302,6 +332,11 @@ async fn wait_target_gone(cdp: &Cdp, target: &str) {
     }
 }
 
+/// Longest a command waits for a `show`/`hide` relaunch to finish.
+const SWAP_WAIT: Duration = Duration::from_secs(90);
+/// How long `show`/`hide` wait for the reopened pages to settle, in all.
+const REOPEN_SETTLE: Duration = Duration::from_secs(15);
+
 /// How long `tabs` waits for one tab to report its URL and title.
 const TAB_INFO_WAIT: Duration = Duration::from_secs(2);
 
@@ -317,6 +352,28 @@ impl BrowserPool {
             browsers: Mutex::new(HashMap::new()),
             profile_locks: Mutex::new(HashMap::new()),
             state: Arc::new(State::default()),
+            handoff_display: Display::Visible,
+            shown: Mutex::new(HashMap::new()),
+            swapping: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Where `show` puts a profile's browser (default: the owner's
+    /// desktop). Tests use `Display::Headless`.
+    pub fn with_handoff_display(mut self, display: Display) -> Self {
+        self.handoff_display = display;
+        self
+    }
+
+    fn is_swapping(&self, profile: &str) -> bool {
+        self.swapping.lock().unwrap().contains(profile)
+    }
+
+    /// Wait (bounded) for a `show`/`hide` of this profile to finish.
+    async fn wait_swap(&self, profile: &str) {
+        let end = Instant::now() + SWAP_WAIT;
+        while self.is_swapping(profile) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -349,6 +406,7 @@ impl BrowserPool {
                 _ => None,
             }
         };
+        let mut saved = Vec::new();
         {
             let mut inner = self.state.inner.lock().unwrap();
             let ids: Vec<String> = inner
@@ -358,8 +416,20 @@ impl BrowserPool {
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {
-                inner.tabs.remove(&id);
+                if let Some(t) = inner.tabs.remove(&id) {
+                    saved.push(Saved { id: id.clone(), url: t.url.clone(), next_ref: t.next_ref });
+                }
                 inner.dead.insert(id, profile.to_owned());
+            }
+        }
+        // A shown browser that died (the owner closed the window): remember
+        // where its tabs were, for `hide`.
+        if let Some(rec) = self.shown.lock().unwrap().get_mut(profile) {
+            for s in saved {
+                match rec.iter_mut().find(|r| r.id == s.id) {
+                    Some(r) => *r = s,
+                    None => rec.push(s),
+                }
             }
         }
         if let Some(e) = entry {
@@ -380,10 +450,16 @@ impl BrowserPool {
             }
             self.drop_browser(profile, &e.cdp).await;
         }
+        Ok((self.launch_entry(profile, self.display, false).await?, true))
+    }
+
+    /// Launch the profile's browser on `display` and record it. The caller
+    /// holds the profile lock and has dropped any previous browser.
+    async fn launch_entry(&self, profile: &str, display: Display, handoff: bool) -> Result<Arc<Entry>> {
         let dir = crate::paths::profile_dir(profile)?;
-        let (browser, cdp) = Browser::launch(&dir, self.display, "about:blank").await?;
+        let (browser, cdp) = Browser::launch(&dir, display, "about:blank").await?;
         let cdp = Arc::new(cdp);
-        let ua = if self.display == Display::Headless {
+        let ua = if display == Display::Headless {
             cdp.call(None, "Browser.getVersion", json!({}))
                 .await
                 .ok()
@@ -391,10 +467,20 @@ impl BrowserPool {
         } else {
             None
         };
-        let stub_passkeys = self.display != Display::Visible;
-        let entry = Arc::new(Entry { cdp, browser: Mutex::new(Some(browser)), ua, stub_passkeys });
+        let stub_passkeys = display != Display::Visible;
+        let entry = Arc::new(Entry { cdp, browser: Mutex::new(Some(browser)), ua, stub_passkeys, handoff });
         self.browsers.lock().unwrap().insert(profile.to_owned(), entry.clone());
-        Ok((entry, true))
+        Ok(entry)
+    }
+
+    /// Close a browser cleanly (its cookies reach the disk), then make sure
+    /// its processes are gone.
+    async fn close_entry(e: &Entry) {
+        let _ = tokio::time::timeout(Duration::from_secs(3), e.cdp.call(None, "Browser.close", json!({}))).await;
+        let browser = e.browser.lock().unwrap().take();
+        if let Some(b) = browser {
+            b.shutdown(Duration::from_secs(5)).await;
+        }
     }
 
     // ---- tabs -----------------------------------------------------------
@@ -437,18 +523,64 @@ impl BrowserPool {
     }
 
     /// Record a page as a Valet tab and watch it for navigations.
-    fn register(&self, profile: &str, entry: &Entry, target: &str, session: String, main_frame: String) -> String {
+    fn register(
+        &self,
+        profile: &str,
+        entry: &Entry,
+        target: &str,
+        session: String,
+        main_frame: String,
+        url: &str,
+    ) -> String {
         let id = format!("t{}", self.state.counter.fetch_add(1, Ordering::SeqCst) + 1);
+        let watcher = self.spawn_watcher(entry, &id, &session, main_frame);
+        let tab = Self::new_tab(profile, entry, target, session, watcher, 0, url);
+        self.state.inner.lock().unwrap().tabs.insert(id.clone(), tab);
+        id
+    }
+
+    fn new_tab(
+        profile: &str,
+        entry: &Entry,
+        target: &str,
+        session: String,
+        watcher: tokio::task::JoinHandle<()>,
+        next_ref: u64,
+        url: &str,
+    ) -> Tab {
+        Tab {
+            profile: profile.to_owned(),
+            target: target.to_owned(),
+            session,
+            cdp: entry.cdp.clone(),
+            refs: HashMap::new(),
+            refs_url: String::new(),
+            next_ref,
+            watcher_paused: false,
+            doc_loader: String::new(),
+            doc_refs: HashMap::new(),
+            last_text: String::new(),
+            dialogs: DialogLog::default(),
+            op_lock: Arc::default(),
+            filled: HashSet::new(),
+            filled_loader: String::new(),
+            watcher,
+            url: url.to_owned(),
+        }
+    }
+
+    /// Watch tab `id`'s page (on `session`) for navigations and dialogs.
+    fn spawn_watcher(&self, entry: &Entry, id: &str, session: &str, main_frame: String) -> tokio::task::JoinHandle<()> {
         // A top-level navigation (or pushState/hash change) to a new URL
         // invalidates the ref map.
         let mut rx = entry.cdp.events();
         let weak = Arc::downgrade(&self.state);
         let weak_cdp = Arc::downgrade(&entry.cdp);
-        let tab_id = id.clone();
-        let sess = session.clone();
+        let tab_id = id.to_owned();
+        let sess = session.to_owned();
         self.state.watchers.fetch_add(1, Ordering::SeqCst);
         let guard = WatcherGuard(self.state.watchers.clone());
-        let watcher = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _guard = guard;
             let mut main = main_frame;
             loop {
@@ -490,21 +622,29 @@ impl BrowserPool {
                 }
                 // `Some(loader)`: a new document committed. `None` with a url:
                 // same-document change.
-                let (loader, url) = match ev.method.as_str() {
+                // The third value is the main frame's new URL.
+                let (loader, url, now_at) = match ev.method.as_str() {
                     "Page.frameNavigated" if ev.params["frame"]["parentId"].is_null() => {
-                        main = ev.params["frame"]["id"].as_str().unwrap_or_default().to_owned();
-                        (
-                            Some(ev.params["frame"]["loaderId"].as_str().unwrap_or_default().to_owned()),
-                            String::new(),
-                        )
+                        let f = &ev.params["frame"];
+                        main = f["id"].as_str().unwrap_or_default().to_owned();
+                        let at = format!(
+                            "{}{}",
+                            f["url"].as_str().unwrap_or_default(),
+                            f["urlFragment"].as_str().unwrap_or_default()
+                        );
+                        (Some(f["loaderId"].as_str().unwrap_or_default().to_owned()), String::new(), at)
                     }
                     "Page.navigatedWithinDocument" if ev.params["frameId"].as_str() == Some(main.as_str()) => {
-                        (None, ev.params["url"].as_str().unwrap_or_default().to_owned())
+                        let u = ev.params["url"].as_str().unwrap_or_default().to_owned();
+                        (None, u.clone(), u)
                     }
                     _ => continue,
                 };
                 let Some(state) = weak.upgrade() else { break };
                 let mut inner = state.inner.lock().unwrap();
+                if let Some(tab) = inner.tabs.get_mut(&tab_id) {
+                    tab.url = now_at;
+                }
                 if let Some(tab) = inner.tabs.get_mut(&tab_id)
                     && !tab.watcher_paused
                 {
@@ -522,34 +662,14 @@ impl BrowserPool {
                     }
                 }
             }
-        });
-        self.state.inner.lock().unwrap().tabs.insert(
-            id.clone(),
-            Tab {
-                profile: profile.to_owned(),
-                target: target.to_owned(),
-                session,
-                cdp: entry.cdp.clone(),
-                refs: HashMap::new(),
-                refs_url: String::new(),
-                next_ref: 0,
-                watcher_paused: false,
-                doc_loader: String::new(),
-                doc_refs: HashMap::new(),
-                last_text: String::new(),
-                dialogs: DialogLog::default(),
-                op_lock: Arc::default(),
-                filled: HashSet::new(),
-                filled_loader: String::new(),
-                watcher,
-            },
-        );
-        id
+        })
     }
 
     /// Turn an error into `browser_exited:` when the browser is gone.
     pub(crate) async fn fail(&self, profile: &str, cdp: &Arc<Cdp>, err: anyhow::Error) -> anyhow::Error {
         if err.to_string().contains("connection closed") || cdp.closed() {
+            // A `show`/`hide` closed this browser on purpose; judge after it.
+            self.wait_swap(profile).await;
             let end = Instant::now() + Duration::from_secs(3);
             loop {
                 let dead = match self.browsers.lock().unwrap().get(profile) {
@@ -571,18 +691,28 @@ impl BrowserPool {
 
     #[doc(hidden)]
     pub async fn tab_handle(&self, tab: &str) -> Result<TabHandle> {
-        let h = {
-            let inner = self.state.inner.lock().unwrap();
-            if inner.dead.contains_key(tab) {
-                bail!("browser_exited: the browser for tab {tab} exited; open a new tab");
+        let mut swapped = false;
+        let h = loop {
+            let h = {
+                let inner = self.state.inner.lock().unwrap();
+                if inner.dead.contains_key(tab) {
+                    bail!("browser_exited: the browser for tab {tab} exited; open a new tab");
+                }
+                let t = inner.tabs.get(tab).ok_or_else(|| anyhow!("unknown_tab: no tab '{tab}'"))?;
+                TabHandle {
+                    cdp: t.cdp.clone(),
+                    session: t.session.clone(),
+                    target: t.target.clone(),
+                    profile: t.profile.clone(),
+                }
+            };
+            // Mid `show`/`hide`: wait for the tab's new page, once.
+            if !swapped && self.is_swapping(&h.profile) {
+                self.wait_swap(&h.profile).await;
+                swapped = true;
+                continue;
             }
-            let t = inner.tabs.get(tab).ok_or_else(|| anyhow!("unknown_tab: no tab '{tab}'"))?;
-            TabHandle {
-                cdp: t.cdp.clone(),
-                session: t.session.clone(),
-                target: t.target.clone(),
-                profile: t.profile.clone(),
-            }
+            break h;
         };
         let dead = match self.browsers.lock().unwrap().get(&h.profile) {
             Some(e) if Arc::ptr_eq(&e.cdp, &h.cdp) => !e.alive(),
@@ -615,7 +745,9 @@ impl BrowserPool {
     /// ...) do not take it, so a holder can call them. `close` takes it
     /// too: closing a locked tab waits for the holder to finish, and the
     /// holder never calls `close`, so this can't deadlock. The guard owns
-    /// its mutex, so it stays valid after the tab is forgotten.
+    /// its mutex, so it stays valid after the tab is forgotten. `show` and
+    /// `hide` hold several: all in ascending id order, then the profile lock
+    /// (see `lock_for_relaunch`).
     #[doc(hidden)]
     pub async fn lock_tab(&self, tab: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let lock = {
@@ -764,32 +896,36 @@ impl BrowserPool {
     /// Find or create a page and register it. Caller holds the profile lock.
     async fn create_tab(&self, profile: &str, entry: &Arc<Entry>, fresh: bool) -> Result<String> {
         let target = if fresh {
-            // Adopt the page the browser started with (`about:blank`), and
-            // close anything else it opened, so a new browser starts clean.
-            let end = Instant::now() + Duration::from_secs(5);
-            let (start, others) = loop {
-                let pages = entry.cdp.pages().await?;
-                let blank = pages.iter().position(|(_, u)| u == "about:blank");
-                if let Some(i) = blank.or_else(|| (Instant::now() >= end).then_some(0)).filter(|&i| i < pages.len()) {
-                    let start = pages[i].0.clone();
-                    let others: Vec<String> = pages.into_iter().map(|(t, _)| t).filter(|t| *t != start).collect();
-                    break (start, others);
-                }
-                if Instant::now() >= end {
-                    bail!("the new browser has no page");
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            };
-            for t in others {
-                let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": t })).await;
-            }
-            start
+            Self::adopt_start_page(entry).await?
         } else {
             let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
             r["targetId"].as_str().context("no targetId")?.to_owned()
         };
         let (session, frame) = Self::setup_page(entry, &target).await?;
-        Ok(self.register(profile, entry, &target, session, frame))
+        Ok(self.register(profile, entry, &target, session, frame, "about:blank"))
+    }
+
+    /// The page a new browser started with (`about:blank`); anything else
+    /// it opened is closed, so a new browser starts clean.
+    async fn adopt_start_page(entry: &Entry) -> Result<String> {
+        let end = Instant::now() + Duration::from_secs(5);
+        let (start, others) = loop {
+            let pages = entry.cdp.pages().await?;
+            let blank = pages.iter().position(|(_, u)| u == "about:blank");
+            if let Some(i) = blank.or_else(|| (Instant::now() >= end).then_some(0)).filter(|&i| i < pages.len()) {
+                let start = pages[i].0.clone();
+                let others: Vec<String> = pages.into_iter().map(|(t, _)| t).filter(|t| *t != start).collect();
+                break (start, others);
+            }
+            if Instant::now() >= end {
+                bail!("the new browser has no page");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        for t in others {
+            let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": t })).await;
+        }
+        Ok(start)
     }
 
     /// Navigate, clear refs, wait to settle. Returns whether it settled.
@@ -1014,12 +1150,12 @@ impl BrowserPool {
                 }
                 inner.tabs.values().filter(|t| t.profile == profile).map(|t| t.target.clone()).collect()
             };
-            for (target, _, _) in pages.iter().filter(|(t, _, _)| !known.contains(t)) {
+            for (target, url, _) in pages.iter().filter(|(t, _, _)| !known.contains(t)) {
                 // A target that is closing may never answer: don't wait long.
                 if let Ok(Ok((session, frame))) =
                     tokio::time::timeout(Duration::from_secs(5), Self::setup_page(&entry, target)).await
                 {
-                    self.register(&profile, &entry, target, session, frame);
+                    self.register(&profile, &entry, target, session, frame, url);
                 }
             }
         }
@@ -1042,6 +1178,264 @@ impl BrowserPool {
         Ok(out)
     }
 
+    // ---- handoff ----------------------------------------------------------
+
+    /// Relaunch the profile's browser on the handoff display (normally the
+    /// owner's desktop), reopening every tab at its URL under the same id.
+    /// Cookies and storage carry over; in-page state does not.
+    pub async fn show(&self, profile: &str) -> Result<()> {
+        self.relaunch(profile, self.handoff_display, true).await
+    }
+
+    /// Relaunch a shown profile's browser back on the pool's own display,
+    /// tabs reopened as for `show`. Also brings back the tabs of a shown
+    /// browser the owner closed.
+    pub async fn hide(&self, profile: &str) -> Result<()> {
+        self.relaunch(profile, self.display, false).await
+    }
+
+    /// True between `show` and `hide`.
+    pub fn shown(&self, profile: &str) -> bool {
+        self.shown.lock().unwrap().contains_key(profile)
+    }
+
+    /// True when the profile is shown but its shown browser has exited
+    /// (the owner closed the window).
+    pub async fn visible_closed(&self, profile: &str) -> bool {
+        if !self.shown(profile) {
+            return false;
+        }
+        let entry = self.browsers.lock().unwrap().get(profile).cloned();
+        match entry {
+            Some(e) if e.handoff => !e.alive(),
+            _ => true,
+        }
+    }
+
+    /// Live tab ids of a profile, in ascending order.
+    fn profile_tab_ids(&self, profile: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state
+            .inner
+            .lock()
+            .unwrap()
+            .tabs
+            .iter()
+            .filter(|(_, t)| t.profile == profile)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_by_key(|id| tab_num(id));
+        ids
+    }
+
+    /// Hold every tab of the profile, then the profile itself.
+    ///
+    /// Lock order: tab locks (ascending id) BEFORE the profile lock. `act`
+    /// holds its tab lock while `tabs()` takes every profile lock, so taking
+    /// the profile lock first and then waiting on a tab held by an `act`
+    /// would deadlock. Ascending ids keep two relaunches of one profile from
+    /// deadlocking each other. A tab registered after the ids were read (a
+    /// popup) can't be locked under the profile lock without inverting the
+    /// order, so everything is released and taken again; after a few tries
+    /// the newcomer is rebound unheld (an operation on it then fails).
+    async fn lock_for_relaunch(
+        &self,
+        profile: &str,
+    ) -> (Vec<tokio::sync::OwnedMutexGuard<()>>, tokio::sync::OwnedMutexGuard<()>) {
+        let mut attempt = 0;
+        loop {
+            let ids = self.profile_tab_ids(profile);
+            let mut guards = Vec::new();
+            let mut held = HashSet::new();
+            for id in ids {
+                let lock = self.state.inner.lock().unwrap().tabs.get(&id).map(|t| t.op_lock.clone());
+                if let Some(lock) = lock {
+                    guards.push(lock.lock_owned().await);
+                    held.insert(id);
+                }
+            }
+            let p = self.profile_lock(profile).lock_owned().await;
+            attempt += 1;
+            if attempt >= 5 || self.profile_tab_ids(profile).iter().all(|id| held.contains(id)) {
+                return (guards, p);
+            }
+        }
+    }
+
+    async fn relaunch(&self, profile: &str, display: Display, handoff: bool) -> Result<()> {
+        if !crate::paths::valid_profile_name(profile) {
+            bail!("invalid_profile: '{profile}' (use a-z, 0-9, '-'; max 32; no leading '-')");
+        }
+        let (_tabs_held, _profile_held) = self.lock_for_relaunch(profile).await;
+        self.swapping.lock().unwrap().insert(profile.to_owned());
+        let swapping = Swapping(&self.swapping, profile.to_owned());
+        // Already where it should be: relaunching would only lose page state.
+        let current = self.browsers.lock().unwrap().get(profile).cloned();
+        if current.is_some_and(|e| e.alive() && e.handoff == handoff) && self.shown(profile) == handoff {
+            return Ok(());
+        }
+
+        // A dead browser's tabs are tombstoned (a shown one's URLs recorded).
+        let old = self.browsers.lock().unwrap().get(profile).cloned();
+        let old = match old {
+            Some(e) if e.alive() => Some(e),
+            Some(e) => {
+                self.drop_browser(profile, &e.cdp).await;
+                None
+            }
+            None => None,
+        };
+        // What to reopen: the live tabs at their current URLs, plus the
+        // tabs of a shown browser that died (unless closed since).
+        let mut plan: Vec<Saved> = Vec::new();
+        if let Some(e) = &old {
+            let reported: HashMap<String, String> =
+                match tokio::time::timeout(Duration::from_secs(5), e.cdp.call(None, "Target.getTargets", json!({})))
+                    .await
+                {
+                    Ok(Ok(v)) => v["targetInfos"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|t| {
+                            (
+                                t["targetId"].as_str().unwrap_or_default().to_owned(),
+                                t["url"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect(),
+                    _ => HashMap::new(),
+                };
+            let inner = self.state.inner.lock().unwrap();
+            for (id, t) in inner.tabs.iter().filter(|(_, t)| t.profile == profile && Arc::ptr_eq(&t.cdp, &e.cdp)) {
+                let url = reported.get(&t.target).cloned().unwrap_or_else(|| t.url.clone());
+                plan.push(Saved { id: id.clone(), url, next_ref: t.next_ref });
+            }
+        }
+        if let Some(rec) = self.shown.lock().unwrap().get(profile).cloned() {
+            let inner = self.state.inner.lock().unwrap();
+            for s in rec {
+                if inner.dead.get(&s.id).is_some_and(|p| p == profile) && !plan.iter().any(|p| p.id == s.id) {
+                    plan.push(s);
+                }
+            }
+        }
+        plan.sort_by_key(|s| tab_num(&s.id));
+        if old.is_none() && plan.is_empty() && !handoff {
+            // Nothing running and nothing to bring back.
+            self.shown.lock().unwrap().remove(profile);
+            return Ok(());
+        }
+
+        if let Some(e) = old {
+            {
+                let mut b = self.browsers.lock().unwrap();
+                if b.get(profile).is_some_and(|cur| Arc::ptr_eq(&cur.cdp, &e.cdp)) {
+                    b.remove(profile);
+                }
+            }
+            Self::close_entry(&e).await;
+        }
+        let entry = self.launch_entry(profile, display, handoff).await?;
+        let r: Result<()> = async {
+            let start = Self::adopt_start_page(&entry).await?;
+            let mut opened: Vec<(String, String)> = Vec::new(); // (session, url)
+            for (i, s) in plan.iter().enumerate() {
+                let target = if i == 0 {
+                    start.clone()
+                } else {
+                    let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
+                    r["targetId"].as_str().context("no targetId")?.to_owned()
+                };
+                let (session, frame) = Self::setup_page(&entry, &target).await?;
+                // Only pages an agent could open itself are reopened (no
+                // `file:`, `chrome:`, error pages): the rest stay blank.
+                let url = if check_url(&s.url).is_ok() { s.url.clone() } else { "about:blank".to_owned() };
+                if self.rebind(profile, &entry, s, &target, session.clone(), frame, &url) {
+                    opened.push((session, url));
+                } else if i > 0 {
+                    let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
+                }
+            }
+            // Load them all at once, waiting a bounded time for them to settle.
+            let end = Instant::now() + REOPEN_SETTLE.min(self.settle_max);
+            let mut loads = Vec::new();
+            for (session, url) in opened.iter().filter(|(_, u)| u != "about:blank") {
+                let (cdp, session, url) = (entry.cdp.clone(), session.clone(), url.clone());
+                loads.push(tokio::spawn(async move {
+                    if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
+                        let _ =
+                            crate::settle::wait(&cdp, &session, end.saturating_duration_since(Instant::now())).await;
+                    }
+                }));
+            }
+            for l in loads {
+                let _ = l.await;
+            }
+            if let Some((session, _)) = opened.first() {
+                let _ = entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            // `fail` waits for relaunches of this profile: not this one.
+            drop(swapping);
+            return Err(self.fail(profile, &entry.cdp, e).await);
+        }
+        let mut shown = self.shown.lock().unwrap();
+        if handoff {
+            let inner = self.state.inner.lock().unwrap();
+            let now: Vec<Saved> = plan
+                .iter()
+                .filter_map(|s| {
+                    inner.tabs.get(&s.id).map(|t| Saved { id: s.id.clone(), url: t.url.clone(), next_ref: t.next_ref })
+                })
+                .collect();
+            shown.insert(profile.to_owned(), now);
+        } else {
+            shown.remove(profile);
+        }
+        Ok(())
+    }
+
+    /// Point tab `s.id` at a new page: a live tab keeps its id, lock and ref
+    /// counter; a tombstoned one comes back. Document state starts over.
+    /// False if the tab was closed meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    fn rebind(
+        &self,
+        profile: &str,
+        entry: &Entry,
+        s: &Saved,
+        target: &str,
+        session: String,
+        frame: String,
+        url: &str,
+    ) -> bool {
+        let watcher = self.spawn_watcher(entry, &s.id, &session, frame);
+        let mut inner = self.state.inner.lock().unwrap();
+        if let Some(t) = inner.tabs.get_mut(&s.id) {
+            t.target = target.to_owned();
+            t.session = session;
+            t.cdp = entry.cdp.clone();
+            t.invalidate();
+            t.reset_filled();
+            t.last_text.clear();
+            t.dialogs = DialogLog::default();
+            t.url = url.to_owned();
+            std::mem::replace(&mut t.watcher, watcher).abort();
+            true
+        } else if inner.dead.remove(&s.id).is_some() {
+            let tab = Self::new_tab(profile, entry, target, session, watcher, s.next_ref, url);
+            inner.tabs.insert(s.id.clone(), tab);
+            true
+        } else {
+            watcher.abort();
+            false
+        }
+    }
+
     /// Close every browser.
     pub async fn shutdown(&self) {
         let entries: Vec<Arc<Entry>> = self.browsers.lock().unwrap().drain().map(|(_, e)| e).collect();
@@ -1050,12 +1444,9 @@ impl BrowserPool {
             inner.tabs.clear();
             inner.dead.clear();
         }
+        self.shown.lock().unwrap().clear();
         for e in entries {
-            let _ = tokio::time::timeout(Duration::from_secs(3), e.cdp.call(None, "Browser.close", json!({}))).await;
-            let browser = e.browser.lock().unwrap().take();
-            if let Some(b) = browser {
-                b.shutdown(Duration::from_secs(5)).await;
-            }
+            Self::close_entry(&e).await;
         }
     }
 }

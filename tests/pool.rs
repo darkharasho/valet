@@ -831,3 +831,158 @@ async fn browser_ui_pages_are_not_tabs() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+async fn eval(pool: &BrowserPool, tab: &str, expr: &str) -> anyhow::Result<serde_json::Value> {
+    let h = pool.tab_handle(tab).await?;
+    let v =
+        h.cdp.call(Some(&h.session), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true})).await?;
+    Ok(v["result"]["value"].clone())
+}
+
+async fn tab_urls(pool: &BrowserPool, profile: &str) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(pool.tabs().await?.into_iter().filter(|t| t.profile == profile).map(|t| (t.tab, t.url)).collect())
+}
+
+#[tokio::test]
+async fn show_hide_keeps_tab_ids_and_urls() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, "about:blank").await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        eval(&pool, "t1", "document.cookie = 'handoff=kept; max-age=3600; path=/'").await?;
+        pool.snapshot("t1").await?;
+        let before = tab_urls(&pool, p).await?;
+        assert_eq!(before.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["t1", "t2", "t3"]);
+        assert_eq!(before[1].1, "about:blank");
+        let pid = pool.browser_pid(p).expect("pid");
+        assert!(!pool.shown(p));
+
+        pool.show(p).await?;
+        assert!(pool.shown(p));
+        assert!(!pool.visible_closed(p).await);
+        assert_ne!(pool.browser_pid(p), Some(pid), "show relaunches the browser");
+        let shown_pid = pool.browser_pid(p);
+        pool.show(p).await?;
+        assert_eq!(pool.browser_pid(p), shown_pid, "showing a shown profile is a no-op");
+        assert_eq!(tab_urls(&pool, p).await?, before, "after show");
+        let e = pool.lookup_ref("t1", "e1").unwrap_err();
+        assert!(e.to_string().starts_with("stale_ref:"), "refs reset: {e}");
+
+        pool.hide(p).await?;
+        assert!(!pool.shown(p));
+        assert_eq!(tab_urls(&pool, p).await?, before, "after hide");
+        assert_eq!(eval(&pool, "t1", "document.cookie").await?, json!("handoff=kept"));
+        let snap = pool.snapshot("t1").await?;
+        assert!(snap.text.contains("Page A"), "{}", snap.text);
+        assert!(!snap.text.contains("[e1]"), "ref numbers keep counting: {}", snap.text);
+        pool.navigate("t3", &format!("{base}/a")).await?;
+        assert_eq!(pool.watcher_count(), 3, "old watchers replaced, not leaked");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn show_waits_for_tab_lock() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = std::sync::Arc::new(BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless));
+    let p = "pool-handoff-lock";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let held = pool.lock_tab("t1").await?;
+        let pid = pool.browser_pid(p);
+        let shower = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.show(p).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!shower.is_finished(), "show must wait for the tab lock");
+        assert_eq!(pool.browser_pid(p), pid, "browser untouched while the tab is held");
+        // A tab-lock holder may still list tabs (act does): no deadlock.
+        tokio::time::timeout(Duration::from_secs(10), pool.tabs()).await.expect("tabs() deadlocked")?;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(60), shower).await.expect("show stuck")??;
+        assert!(pool.shown(p));
+        assert_eq!(tab_urls(&pool, p).await?, [("t1".to_owned(), format!("{base}/a"))]);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn closed_shown_browser_is_detected() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-closed";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, "about:blank").await?;
+        assert!(!pool.visible_closed(p).await, "not shown");
+        pool.show(p).await?;
+        let pid = pool.browser_pid(p).expect("pid");
+        let _cleanup = KillGroup(Some(pid));
+        assert!(!pool.visible_closed(p).await);
+        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status()?;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !pool.visible_closed(p).await && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pool.visible_closed(p).await, "closed window not detected");
+        pool.hide(p).await?;
+        assert!(!pool.shown(p));
+        assert!(!pool.visible_closed(p).await);
+        assert_ne!(pool.browser_pid(p), Some(pid));
+        assert_eq!(
+            tab_urls(&pool, p).await?,
+            [("t1".to_owned(), format!("{base}/a")), ("t2".to_owned(), "about:blank".to_owned())],
+            "tab ids come back after the window was closed"
+        );
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[test]
+fn native_messaging_manifest_copied() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = tempfile::tempdir().unwrap();
+    let missing = src.path().join("google-chrome/NativeMessagingHosts");
+    let chromium = src.path().join("chromium/NativeMessagingHosts");
+    std::fs::create_dir_all(&chromium).unwrap();
+    std::fs::write(chromium.join("com.1password.1password.json"), r#"{"name":"com.1password.1password"}"#).unwrap();
+    std::fs::set_permissions(chromium.join("com.1password.1password.json"), std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+
+    let copied = valet::chrome::copy_native_messaging_manifest(&[missing.clone(), chromium], profile.path()).unwrap();
+    assert!(copied);
+    let dest = profile.path().join("NativeMessagingHosts/com.1password.1password.json");
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), r#"{"name":"com.1password.1password"}"#);
+    assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o644);
+
+    let empty = tempfile::tempdir().unwrap();
+    assert!(!valet::chrome::copy_native_messaging_manifest(&[missing], empty.path()).unwrap(), "no source: skipped");
+    assert!(!empty.path().join("NativeMessagingHosts").exists());
+}

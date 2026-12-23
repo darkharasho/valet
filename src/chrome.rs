@@ -161,6 +161,35 @@ pub fn check_profile_lock(profile: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The 1Password native-messaging manifest a visible browser needs so the
+/// 1Password extension can reach the desktop app.
+pub const ONEPASSWORD_MANIFEST: &str = "com.1password.1password.json";
+
+/// Where the owner's desktop Chrome and Chromium keep native-messaging
+/// manifests, in the order they are tried.
+pub fn native_messaging_sources() -> Vec<PathBuf> {
+    let config = crate::paths::home().join(".config");
+    vec![config.join("google-chrome/NativeMessagingHosts"), config.join("chromium/NativeMessagingHosts")]
+}
+
+/// Copy the 1Password manifest from the first of `sources` that has it into
+/// `<profile>/NativeMessagingHosts/` (mode 0644). False, touching nothing,
+/// when no source has one. `sources` is a parameter so tests never read the
+/// owner's real config.
+#[doc(hidden)]
+pub fn copy_native_messaging_manifest(sources: &[PathBuf], profile: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(src) = sources.iter().map(|d| d.join(ONEPASSWORD_MANIFEST)).find(|f| f.is_file()) else {
+        return Ok(false);
+    };
+    let dir = profile.join("NativeMessagingHosts");
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let dest = dir.join(ONEPASSWORD_MANIFEST);
+    std::fs::copy(&src, &dest).with_context(|| format!("copying {}", src.display()))?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
+    Ok(true)
+}
+
 /// Chromium's command line (after the binary).
 fn chrome_args(profile: &Path, display: Display, url: &str) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -191,6 +220,12 @@ impl Browser {
         let chrome = chrome_binary()?;
         check_profile_lock(profile)?;
         clear_last_session(profile)?;
+        if display == Display::Visible
+            && let Err(e) = copy_native_messaging_manifest(&native_messaging_sources(), profile)
+        {
+            // 1Password in that window just won't reach the desktop app.
+            eprintln!("valet: 1Password native-messaging manifest not copied: {e:#}");
+        }
         let args = chrome_args(profile, display, url);
 
         let mut cmd = match display {
