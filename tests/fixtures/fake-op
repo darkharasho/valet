@@ -17,6 +17,7 @@ if [ -f "$d/desktop" ] && [ -z "${OP_SERVICE_ACCOUNT_TOKEN+x}" ]; then
 elif [ "$OP_SERVICE_ACCOUNT_TOKEN" != "$(cat "$d/token")" ]; then
   echo "invalid service account token" >&2; exit 1
 fi
+[ -f "$d/item_delay" ] && sleep "$(cat "$d/item_delay")"
 if [ -f "$d/item_err" ]; then cat "$d/item_err" >&2; exit 1; fi
 if [ "$1 $2" = "item list" ]; then cat "$d/items.json"; exit 0; fi
 if [ "$1 $2" = "item get" ]; then

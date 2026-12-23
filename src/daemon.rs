@@ -6,6 +6,7 @@ use crate::audit::{Audit, AuditEntry, now_rfc3339};
 use crate::auth::{Clients, clients_path};
 use crate::chrome::Display;
 use crate::config;
+use crate::notify::Notifier;
 use crate::login::Login;
 use crate::onepassword::Op;
 use crate::paths;
@@ -130,7 +131,7 @@ fn lock_daemon(dir: &Path, socket: &Path) -> Result<std::fs::File> {
 }
 
 pub async fn serve(display: Display, socket: &Path) -> Result<()> {
-    serve_with_op(display, socket, None, Vec::new()).await
+    serve_with_notifier(display, socket, None, Vec::new(), Arc::new(Notifier::from_env())).await
 }
 
 /// `serve` with a chosen `op` binary and extra child env (tests only; `None`
@@ -141,6 +142,19 @@ pub async fn serve_with_op(
     socket: &Path,
     op_binary: Option<PathBuf>,
     op_env: Vec<(String, String)>,
+) -> Result<()> {
+    // Tests never reach the real notify-send.
+    serve_with_notifier(display, socket, op_binary, op_env, Arc::new(Notifier::disabled())).await
+}
+
+/// `serve_with_op` with a chosen notifier (tests supply a fake).
+#[doc(hidden)]
+pub async fn serve_with_notifier(
+    display: Display,
+    socket: &Path,
+    op_binary: Option<PathBuf>,
+    op_env: Vec<(String, String)>,
+    notifier: Arc<Notifier>,
 ) -> Result<()> {
     let cfg_path = config::config_path();
     let cfg = config::load(&cfg_path)
@@ -154,6 +168,7 @@ pub async fn serve_with_op(
     for (k, v) in &op_env {
         op = op.with_env(k, v);
     }
+    let op = op.with_notifier(notifier);
     let login = Login::new(op, loopback);
     let dir = socket.parent().context("socket path has no parent directory")?;
     ensure_private_dir(dir)?;

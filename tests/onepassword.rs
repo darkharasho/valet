@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use valet::config::{OpConfig, OpMode};
+use valet::notify::Notifier;
 use valet::onepassword::Op;
+use std::sync::Arc;
 
 const TOKEN: &str = "ops_abc+def/ghi=";
 
@@ -279,4 +281,58 @@ async fn op_check_rereads_token() {
     login.check().await.unwrap();
     assert_eq!(reads(&r), 2, "{}", r.log());
     assert_eq!(r.log().lines().filter(|l| l.starts_with("item list")).count(), 2, "{}", r.log());
+}
+
+const NUDGE_LINE: &str = "1Password approval needed";
+
+/// A fake notifier next to its log, in its own temp dir.
+fn fake_notifier() -> (TempDir, Arc<Notifier>) {
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("fake-notify");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-notify"), &bin).unwrap();
+    (d, Arc::new(Notifier::with_binary(bin)))
+}
+
+async fn nudges(d: &TempDir) -> usize {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::read_to_string(d.path().join("log")).unwrap_or_default().matches(NUDGE_LINE).count()
+}
+
+#[tokio::test]
+async fn slow_desktop_call_nudges_exactly_once() {
+    let r = Rig::new();
+    std::fs::write(r.path("item_delay"), "1.5").unwrap();
+    let (nd, n) = fake_notifier();
+    let op = r.desktop_op(OpConfig::default()).with_notifier(n).with_nudge_after(Duration::from_millis(500));
+    assert!(!op.items().await.unwrap().is_empty());
+    assert_eq!(nudges(&nd).await, 1);
+    let log = std::fs::read_to_string(nd.path().join("log")).unwrap();
+    assert!(log.contains("Valet is waiting for you to approve 1Password (up to 60 s)."), "{log}");
+}
+
+#[tokio::test]
+async fn fast_desktop_call_does_not_nudge() {
+    let r = Rig::new();
+    let (nd, n) = fake_notifier();
+    let op = r.desktop_op(OpConfig::default()).with_notifier(n);
+    assert!(!op.items().await.unwrap().is_empty());
+    assert_eq!(nudges(&nd).await, 0);
+}
+
+#[tokio::test]
+async fn service_account_nudges_only_for_the_token_read() {
+    let r = Rig::new();
+    std::fs::write(r.path("read_delay"), "1.5").unwrap();
+    let (nd, n) = fake_notifier();
+    let op = r.op().with_notifier(n).with_nudge_after(Duration::from_millis(500));
+    op.items().await.unwrap();
+    assert_eq!(nudges(&nd).await, 1);
+
+    // A slow item command with the token in hand does not nudge.
+    std::fs::remove_file(r.path("read_delay")).unwrap();
+    std::fs::write(r.path("item_delay"), "1.5").unwrap();
+    let (nd2, n2) = fake_notifier();
+    let op = r.op().with_notifier(n2).with_nudge_after(Duration::from_millis(500));
+    op.items().await.unwrap();
+    assert_eq!(nudges(&nd2).await, 0);
 }

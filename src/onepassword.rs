@@ -4,11 +4,13 @@
 //! Exact host only, `https` only; anything unparsable fails closed.
 
 use crate::config::{OpConfig, OpMode};
+use crate::notify::Notifier;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
@@ -204,6 +206,8 @@ pub struct Credentials {
 }
 
 const LIST_TTL: Duration = Duration::from_secs(60);
+/// How long an `op` call waits for the desktop app before the owner is nudged.
+const NUDGE_AFTER: Duration = Duration::from_secs(2);
 const TOKEN_ENV: &str = "OP_SERVICE_ACCOUNT_TOKEN";
 
 pub struct Op {
@@ -212,6 +216,8 @@ pub struct Op {
     extra_env: Vec<(String, String)>,
     read_timeout: Duration,
     other_timeout: Duration,
+    notifier: Option<Arc<Notifier>>,
+    nudge_after: Duration,
     token: tokio::sync::Mutex<Option<Secret>>,
     list: tokio::sync::Mutex<Option<(Instant, Vec<OpItem>)>>,
 }
@@ -272,6 +278,8 @@ impl Op {
             extra_env: Vec::new(),
             read_timeout: Duration::from_secs(60),
             other_timeout: Duration::from_secs(20),
+            notifier: None,
+            nudge_after: NUDGE_AFTER,
             token: tokio::sync::Mutex::new(None),
             list: tokio::sync::Mutex::new(None),
         }
@@ -281,6 +289,19 @@ impl Op {
     pub fn with_timeouts(mut self, read: Duration, other: Duration) -> Self {
         self.read_timeout = read;
         self.other_timeout = other;
+        self
+    }
+
+    /// Nudge the owner with a desktop notification when a call that needs
+    /// their approval in the 1Password app has waited 2 s.
+    pub fn with_notifier(mut self, n: Arc<Notifier>) -> Self {
+        self.notifier = Some(n);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_nudge_after(mut self, d: Duration) -> Self {
+        self.nudge_after = d;
         self
     }
 
@@ -323,7 +344,25 @@ impl Op {
             .spawn()
             .map_err(|e| unavailable(&format!("cannot run op ({})", e.kind())))?;
         // Dropping the future on timeout drops the child, which kills it.
-        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        // A call without a token goes through the desktop app, which may be
+        // waiting on the owner; nudge them once if it takes a while.
+        let nudge = token.is_none().then_some(self.notifier.as_ref()).flatten();
+        let wait = async {
+            let mut fut = Box::pin(child.wait_with_output());
+            if let Some(n) = nudge {
+                tokio::select! {
+                    r = &mut fut => return r,
+                    _ = tokio::time::sleep(self.nudge_after) => {}
+                }
+                n.tell(
+                    "1Password approval needed",
+                    "Valet is waiting for you to approve 1Password (up to 60 s).",
+                )
+                .await;
+            }
+            fut.await
+        };
+        match tokio::time::timeout(timeout, wait).await {
             Err(_) => Err(unavailable("op timed out")),
             Ok(Err(e)) => Err(unavailable(&format!("op failed ({})", e.kind()))),
             Ok(Ok(o)) => Ok(Out {
