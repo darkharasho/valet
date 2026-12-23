@@ -642,7 +642,22 @@ impl Login {
                 }
             },
             None => match matches.as_slice() {
-                [] => return Ok(no_match(format!("no 1Password item matches {host}"), Vec::new())),
+                [] => {
+                    // Signed-in pages often live on a host with no item
+                    // (Google signs in on accounts.google.com, not
+                    // play.google.com). Look (read-only, never typing): no
+                    // sign-in form and a plain heading means signed in.
+                    if self.signed_in_without_form(h, &start).await {
+                        return Ok(LoginResult {
+                            status: LoginStatus::LoggedIn,
+                            item: None,
+                            steps: Vec::new(),
+                            reason: Some("no sign-in form on this page".into()),
+                            candidates: Vec::new(),
+                        });
+                    }
+                    return Ok(no_match(format!("no 1Password item matches {host}"), Vec::new()));
+                }
                 [one] => (*one).clone(),
                 several => {
                     return Ok(no_match(
@@ -690,6 +705,24 @@ impl Login {
             clear_unsent(h, &unsent).await;
         }
         r.map(|()| out)
+    }
+
+    /// Read-only: the page shows no sign-in field (once it has finished
+    /// rendering) and its heading is neither an error nor a prompt. Any
+    /// failure to look counts as "not shown signed in".
+    async fn signed_in_without_form(&self, h: &TabHandle, start: &Frame) -> bool {
+        let Ok(ctx) = isolated_world(h, &start.id).await else { return false };
+        let Ok(mut f) = detect(h, ctx).await else { return false };
+        if f.fillable().is_empty() && f.pending > 0 {
+            match settle_fields(h, ctx, &start.loader, f).await {
+                Ok(Some(g)) => f = g,
+                _ => return false,
+            }
+        }
+        f.fillable().is_empty()
+            && f.pending == 0
+            && !is_error_heading(&f.heading)
+            && !is_pending_heading(&f.heading)
     }
 
     #[allow(clippy::too_many_arguments)]

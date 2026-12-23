@@ -404,6 +404,32 @@ async fn already_signed_in() {
 }
 
 #[tokio::test]
+async fn signed_in_page_without_matching_item_is_logged_in() {
+    // Google signs in on accounts.google.com, so play.google.com has no
+    // item: a signed-in page there must not read as a failure.
+    let (base, pool, p) = setup!("login-nomatch-signed-in");
+    let rig = Rig::one(&base); // items are on 127.0.0.1 only
+    let other = base.replace("127.0.0.1", "localhost");
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{other}/home")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::LoggedIn), "{}", serde_json::to_string(&res)?);
+        assert_eq!(res.reason.as_deref(), Some("no sign-in form on this page"));
+        assert!(res.item.is_none());
+
+        // A real sign-in form on a host with no item is still no_match.
+        pool.navigate("t1", &format!("{other}/one")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
 async fn rejected_password_cools_down() {
     let (base, pool, p) = setup!("login-reject");
     let rig = Rig::one(&base);
