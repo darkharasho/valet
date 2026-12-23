@@ -15,7 +15,9 @@ const POLL: Duration = Duration::from_millis(500);
 const BAR_WORLD: &str = "valet-done-bar";
 
 /// The handoff overlay: a glowing frame around the window (clicks pass
-/// through it) and a "Valet needs you" card with an "I'm done" button, so
+/// through it) and a compact "Valet" pill with an "I'm done" button (the
+/// agent's reason shows on hover; a swap button moves it to the other
+/// corner when it covers something), so
 /// it can't be mistaken for the site's own UI. Runs in `BAR_WORLD`, so page
 /// script can't call into it; only a trusted (real) click counts; it comes
 /// back if the page removes it. `__REASON__` is replaced with a JSON string.
@@ -30,13 +32,20 @@ const BAR_JS: &str = r#"(() => {
       border: 4px solid #f5a524; box-shadow: inset 0 0 24px rgba(245,165,36,.55);
       animation: glow 2s ease-in-out infinite; }
     .card { position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; box-sizing: border-box;
-      width: 300px; padding: 12px 14px; border-radius: 12px; background: #111418; color: #f2f2f2;
+      max-width: 300px; padding: 6px 6px 6px 12px; border-radius: 999px; background: #111418; color: #f2f2f2;
       border: 2px solid #f5a524; box-shadow: 0 6px 24px rgba(0,0,0,.45);
-      font: 13px/1.35 system-ui, sans-serif; display: flex; flex-direction: column; gap: 8px; }
-    .head { font-weight: 700; font-size: 14px; color: #f5a524; letter-spacing: .02em; }
-    .why { color: #d6d6d6; overflow-wrap: anywhere; max-height: 5.4em; overflow: hidden; }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .hint { color: #9aa0a6; font-size: 11px; }
+      font: 13px/1.35 system-ui, sans-serif; display: flex; flex-direction: column; gap: 6px; }
+    .card.left { right: auto; left: 16px; }
+    .card:hover { border-radius: 12px; }
+    .head { font-weight: 700; font-size: 13px; color: #f5a524; letter-spacing: .02em; white-space: nowrap; }
+    .why, .hint { display: none; }
+    .card:hover .why { display: block; color: #d6d6d6; overflow-wrap: anywhere; max-height: 5.4em; overflow: hidden; }
+    .card:hover .hint { display: inline; color: #9aa0a6; font-size: 11px; }
+    .row { display: flex; justify-content: flex-start; align-items: center; gap: 8px; }
+    .bar { display: flex; align-items: center; gap: 8px; }
+    .swap { all: initial; cursor: pointer; color: #f5a524; font: 700 15px system-ui, sans-serif; padding: 4px 6px;
+      border-radius: 6px; }
+    .swap:hover { background: rgba(245,165,36,.18); }
     button { all: initial; cursor: pointer; font: 700 14px system-ui, sans-serif; color: #111418;
       background: #f5a524; padding: 9px 16px; border-radius: 8px;
       animation: pulse 1.6s ease-in-out infinite; }
@@ -56,7 +65,7 @@ const BAR_JS: &str = r#"(() => {
     card.className = 'card';
     const head = document.createElement('div');
     head.className = 'head';
-    head.textContent = '◆ Valet needs you';
+    head.textContent = '\u25C6 Valet';
     const why = document.createElement('div');
     why.className = 'why';
     why.textContent = reason;
@@ -66,7 +75,7 @@ const BAR_JS: &str = r#"(() => {
     hint.className = 'hint';
     hint.textContent = 'Or close this window';
     const b = document.createElement('button');
-    const done = () => { b.textContent = 'Done ✓'; b.className = 'done'; };
+    const done = () => { b.textContent = 'Done \u2713'; b.className = 'done'; };
     b.textContent = "I'm done";
     if (globalThis.__valetDone) done();
     b.addEventListener('click', e => {
@@ -74,8 +83,21 @@ const BAR_JS: &str = r#"(() => {
       globalThis.__valetDone = true;
       done();
     });
-    row.append(hint, b);
-    card.append(head, why, row);
+    // Swap corners when the card covers something on the page.
+    const swap = document.createElement('button');
+    swap.className = 'swap';
+    swap.textContent = '\u21C6';
+    swap.title = 'Move to the other corner';
+    swap.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      card.classList.toggle('left');
+    });
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    bar.append(head, swap, b);
+    row.append(hint);
+    // Details grow upward on hover, so the buttons never move under the pointer.
+    card.append(why, row, bar);
     sr.append(style, frame, card);
     root.appendChild(host);
   };
