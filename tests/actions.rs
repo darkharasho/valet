@@ -809,4 +809,40 @@ mod approval {
         pool.shutdown().await;
         r.unwrap();
     }
+
+    #[tokio::test]
+    async fn input_buttons_are_read() {
+        // The text of an <input type=submit> lives in its user-agent shadow tree.
+        let page = format!(
+            "<html><body><h1>Before</h1><input type=\"submit\" value=\"Next\" style=\"width:200px;height:40px\" onclick=\"{H1}\"><input type=\"button\" value=\"Publish\" style=\"width:200px;height:40px\" onclick=\"{H1}\"></body></html>"
+        );
+        let (base, pool, p) = setup!("act-input-btn", vec![("/a", page)]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "deny").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let e = act(&pool, "t1", &find_ref(&s.text, "button \"Publish\""), Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: the owner didn't approve \"Publish\""), "{e}");
+            let res = act(&pool, "t1", &find_ref(&s.text, "button \"Next\""), Action::Click, None, Some(&confirm)).await?;
+            assert!(res.diff.contains("Fired"), "{}", res.diff);
+            assert_eq!(rig.log().lines().count(), 1, "only Publish asked: {}", rig.log());
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn risky_button_in_shadow_root_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><div id=\"host\"></div><script>function fire(){{{H1}}}\
+             const s = document.getElementById('host').attachShadow({{mode:'open'}});\
+             s.innerHTML = '<span role=\"group\" tabindex=\"0\" aria-label=\"Row\" style=\"display:inline-block\"><button onclick=\"fire()\"><b>Delete</b></button></span>';\
+             </script></body></html>"
+        );
+        denied("act-shadow-risky", page, "group \"Row\"", 0, "Delete on").await;
+    }
 }

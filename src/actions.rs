@@ -353,14 +353,16 @@ fn unreadable() -> anyhow::Error {
     anyhow!("declined: the owner didn't approve this click (couldn't read what the click would hit)")
 }
 
-/// The DOM node under a point, by backend id (CDP, never page JS).
+/// The DOM node under a point, by backend id (CDP, never page JS). Inside a
+/// built-in control (an input's text) that is the control itself: the page
+/// snapshot `names_under` reads has no user-agent shadow trees.
 async fn hit_at(h: &TabHandle, x: f64, y: f64) -> Result<i64> {
     let r = h
         .cdp
         .call(
             Some(&h.session),
             "DOM.getNodeForLocation",
-            json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true }),
+            json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": false }),
         )
         .await?;
     r["backendNodeId"].as_i64().ok_or_else(|| anyhow!("no node at the click point"))
