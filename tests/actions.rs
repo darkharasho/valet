@@ -717,4 +717,96 @@ mod approval {
         );
         denied("act-cover", page, "button \"Next\"", 0, "Delete on").await;
     }
+
+    #[tokio::test]
+    async fn focusable_span_inside_risky_link_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><a href=\"/x\" aria-label=\"Delete project\" onclick=\"event.preventDefault();{H1}\"><span tabindex=\"0\">Open</span></a></body></html>"
+        );
+        denied("act-span-link", page, "Open", 0, "Delete project on").await;
+    }
+
+    #[tokio::test]
+    async fn risky_button_far_above_the_hit_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><div role=\"button\" aria-label=\"Publish\" onclick=\"{H1}\"><div><div><div><div><div><span tabindex=\"0\" aria-label=\"Go\">Go</span></div></div></div></div></div></div></body></html>"
+        );
+        denied("act-far", page, "\"Go\"", 0, "Publish on").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_in_risky_dialog_not_asked() {
+        let page = format!(
+            "<html><body><h1>Before</h1><div role=\"dialog\" aria-label=\"Delete this?\"><h2>Delete this?</h2><p>This removes the project.</p><button onclick=\"{H1}\">Cancel</button></div></body></html>"
+        );
+        let (base, pool, p) = setup!("act-cancel", vec![("/a", page)]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "deny").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "button \"Cancel\"");
+            let res = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await?;
+            assert!(res.diff.contains("Fired"), "{}", res.diff);
+            assert_eq!(rig.log(), "", "Cancel is not a risky click");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_deep_to_read_is_declined() {
+        let page = format!(
+            "<html><body><h1>Before</h1>{}<span tabindex=\"0\" aria-label=\"Deep\" onmousedown=\"{H1}\">Deep</span>{}</body></html>",
+            "<div>".repeat(70),
+            "</div>".repeat(70)
+        );
+        let (base, pool, p) = setup!("act-deep", vec![("/a", page)]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "approve").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "\"Deep\"");
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().contains("couldn't read what the click would hit"), "{e}");
+            assert!(pool.snapshot("t1").await?.text.contains("Before"), "click went through");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deep_harmless_click_goes_through() {
+        // Deeper than a JSON parser's nesting limit for a whole-tree read.
+        let page = format!(
+            "<html><body><h1>Before</h1>{}<span tabindex=\"0\" aria-label=\"Deep\" onmousedown=\"{H1}\">Deep</span>{}</body></html>",
+            "<div>".repeat(60),
+            "</div>".repeat(60)
+        );
+        let (base, pool, p) = setup!("act-deep-ok", vec![("/a", page)]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "deny").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "\"Deep\"");
+            let t = std::time::Instant::now();
+            let res = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await?;
+            assert!(res.diff.contains("Fired"), "{}", res.diff);
+            assert!(t.elapsed() < Duration::from_secs(15), "took {:?}", t.elapsed());
+            assert_eq!(rig.log(), "", "harmless click not asked");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
 }

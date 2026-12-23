@@ -366,73 +366,196 @@ async fn hit_at(h: &TabHandle, x: f64, y: f64) -> Result<i64> {
     r["backendNodeId"].as_i64().ok_or_else(|| anyhow!("no node at the click point"))
 }
 
-/// Nodes from `from` down to the one with backend id `want` (inclusive).
-fn path_to<'a>(from: &'a Value, want: i64, out: &mut Vec<&'a Value>) -> bool {
-    out.push(from);
-    if from["backendNodeId"].as_i64() == Some(want) {
-        return true;
+/// The page's DOM as `DOMSnapshot.captureSnapshot` returns it: flat arrays,
+/// so a deeply nested page can't overflow a JSON parser. Includes shadow
+/// roots, pseudo-elements and same-process frames (one document each).
+struct Flat {
+    strings: Vec<String>,
+    docs: Vec<FlatDoc>,
+}
+
+struct FlatDoc {
+    parent: Vec<i64>,
+    kind: Vec<i64>,
+    name: Vec<i64>,
+    value: Vec<i64>,
+    backend: Vec<i64>,
+    attrs: Vec<Vec<i64>>,
+    pseudo: HashSet<usize>,
+    /// Frame element index -> the document index of its content.
+    content: std::collections::HashMap<usize, usize>,
+    children: Vec<Vec<usize>>,
+}
+
+/// One node: (document, index).
+type At = (usize, usize);
+
+fn ints(v: &Value) -> Vec<i64> {
+    v.as_array().into_iter().flatten().map(|x| x.as_i64().unwrap_or(-1)).collect()
+}
+
+impl Flat {
+    async fn capture(h: &TabHandle) -> Result<Flat> {
+        let r = h.cdp.call(Some(&h.session), "DOMSnapshot.captureSnapshot", json!({ "computedStyles": [] })).await?;
+        let strings = r["strings"].as_array().into_iter().flatten().map(|s| s.as_str().unwrap_or_default().to_owned()).collect();
+        let mut docs = Vec::new();
+        for d in r["documents"].as_array().into_iter().flatten() {
+            let n = &d["nodes"];
+            let parent = ints(&n["parentIndex"]);
+            let mut children = vec![Vec::new(); parent.len()];
+            for (i, &p) in parent.iter().enumerate() {
+                if let Some(c) = usize::try_from(p).ok().and_then(|p| children.get_mut(p)) {
+                    c.push(i);
+                }
+            }
+            let rare_idx = |k: &str| -> Vec<usize> { ints(&n[k]["index"]).into_iter().filter_map(|i| usize::try_from(i).ok()).collect() };
+            let content_vals = ints(&n["contentDocumentIndex"]["value"]);
+            let content = rare_idx("contentDocumentIndex")
+                .into_iter()
+                .zip(content_vals)
+                .filter_map(|(i, d)| Some((i, usize::try_from(d).ok()?)))
+                .collect();
+            docs.push(FlatDoc {
+                kind: ints(&n["nodeType"]),
+                name: ints(&n["nodeName"]),
+                value: ints(&n["nodeValue"]),
+                backend: ints(&n["backendNodeId"]),
+                attrs: n["attributes"].as_array().into_iter().flatten().map(ints).collect(),
+                pseudo: rare_idx("pseudoType").into_iter().collect(),
+                content,
+                children,
+                parent,
+            });
+        }
+        Ok(Flat { strings, docs })
     }
-    for key in ["children", "shadowRoots", "pseudoElements"] {
-        for c in from[key].as_array().into_iter().flatten() {
-            if path_to(c, want, out) {
-                return true;
+
+    fn str(&self, i: i64) -> &str {
+        usize::try_from(i).ok().and_then(|i| self.strings.get(i)).map(String::as_str).unwrap_or_default()
+    }
+
+    fn find(&self, backend: i64) -> Option<At> {
+        self.docs.iter().enumerate().find_map(|(d, doc)| doc.backend.iter().position(|&b| b == backend).map(|i| (d, i)))
+    }
+
+    fn kind(&self, (d, i): At) -> i64 {
+        self.docs[d].kind.get(i).copied().unwrap_or(0)
+    }
+
+    fn backend(&self, (d, i): At) -> i64 {
+        self.docs[d].backend.get(i).copied().unwrap_or(-1)
+    }
+
+    fn tag(&self, (d, i): At) -> String {
+        self.str(self.docs[d].name.get(i).copied().unwrap_or(-1)).to_ascii_lowercase()
+    }
+
+    fn attrs(&self, (d, i): At) -> Vec<(&str, &str)> {
+        let a = self.docs[d].attrs.get(i).map(Vec::as_slice).unwrap_or_default();
+        a.chunks(2).filter(|p| p.len() == 2).map(|p| (self.str(p[0]), self.str(p[1]))).collect()
+    }
+
+    fn attr(&self, at: At, name: &str) -> Option<&str> {
+        self.attrs(at).into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v)
+    }
+
+    fn is_pseudo(&self, (d, i): At) -> bool {
+        self.docs[d].pseudo.contains(&i)
+    }
+
+    /// The node's parent, crossing from a frame's document to the frame.
+    fn parent(&self, (d, i): At) -> Option<At> {
+        match usize::try_from(self.docs[d].parent.get(i).copied().unwrap_or(-1)) {
+            Ok(p) => Some((d, p)),
+            Err(_) => self.docs.iter().enumerate().find_map(|(pd, doc)| {
+                doc.content.iter().find(|(_, c)| **c == d).map(|(fi, _)| (pd, *fi))
+            }),
+        }
+    }
+
+    /// Text of the node's own text children, or of its whole subtree.
+    fn text(&self, (d, i): At, deep: bool) -> String {
+        let doc = &self.docs[d];
+        let mut out = String::new();
+        let mut stack: Vec<usize> = doc.children[i].iter().rev().copied().collect();
+        while let Some(c) = stack.pop() {
+            if doc.kind[c] == 3 {
+                out.push_str(self.str(doc.value[c]));
+                out.push(' ');
+            } else if deep {
+                stack.extend(doc.children[c].iter().rev());
             }
         }
+        out
     }
-    if from["contentDocument"].is_object() && path_to(&from["contentDocument"], want, out) {
-        return true;
+
+    fn is_frame(&self, at: At) -> bool {
+        matches!(self.tag(at).as_str(), "iframe" | "frame" | "embed" | "object")
     }
-    out.pop();
-    false
+
+    /// A frame whose page isn't in this snapshot (another process: a
+    /// cross-site page we can't read).
+    fn opaque_frame(&self, at @ (d, i): At) -> bool {
+        self.is_frame(at) && !self.docs[d].content.contains_key(&i)
+    }
+
+    fn frame_label(&self, at: At) -> String {
+        let src = self.attr(at, "src").or_else(|| self.attr(at, "data")).unwrap_or_default();
+        let host = url::Url::parse(src).ok().and_then(|u| u.host_str().map(str::to_owned));
+        format!("an embedded page from {}", host.unwrap_or_else(|| "another site".to_owned()))
+    }
+
+    /// An element that acts on a click itself: a click inside it means it.
+    fn actionable(&self, at: At) -> bool {
+        let tag = self.tag(at);
+        if matches!(tag.as_str(), "button" | "input" | "label" | "select" | "textarea" | "summary") {
+            return true;
+        }
+        if matches!(tag.as_str(), "a" | "area") && self.attr(at, "href").is_some() {
+            return true;
+        }
+        if self.attr(at, "onclick").is_some() {
+            return true;
+        }
+        self.attr(at, "role").is_some_and(|r| {
+            r.split_ascii_whitespace().any(|r| {
+                matches!(
+                    r.to_ascii_lowercase().as_str(),
+                    "button" | "link" | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "tab" | "option"
+                )
+            })
+        })
+    }
 }
 
-fn text_of(n: &Value, deep: bool, out: &mut String) {
-    if n["nodeType"].as_i64() == Some(3) {
-        out.push_str(n["nodeValue"].as_str().unwrap_or_default());
-        out.push(' ');
-        return;
-    }
-    for c in n["children"].as_array().into_iter().flatten() {
-        if deep || c["nodeType"].as_i64() == Some(3) {
-            text_of(c, deep, out);
-        }
-    }
-    if deep {
-        for c in n["shadowRoots"].as_array().into_iter().flatten() {
-            text_of(c, deep, out);
-        }
-    }
-}
-
-/// Current names of one element: accessible name, visible text (the whole
-/// subtree for the node under the click, its own text for ancestors), and
-/// the attributes that label it.
-async fn names_of(h: &TabHandle, n: &Value, deep: bool, out: &mut Vec<String>) -> Result<()> {
-    if n["nodeType"].as_i64() != Some(1) {
+/// Current names of one element: accessible name, visible text (`deep`:
+/// the whole subtree, else its own text), and the attributes that label it.
+async fn names_of(h: &TabHandle, f: &Flat, at: At, deep: bool, out: &mut Vec<String>) -> Result<()> {
+    if f.kind(at) != 1 {
         return Ok(());
     }
-    let id = n["backendNodeId"].as_i64().ok_or_else(|| anyhow!("no id"))?;
     let ax = h
         .cdp
-        .call(Some(&h.session), "Accessibility.getPartialAXTree", json!({ "backendNodeId": id, "fetchRelatives": false }))
+        .call(
+            Some(&h.session),
+            "Accessibility.getPartialAXTree",
+            json!({ "backendNodeId": f.backend(at), "fetchRelatives": false }),
+        )
         .await?;
     for a in ax["nodes"].as_array().into_iter().flatten() {
         if let Some(v) = a["name"]["value"].as_str() {
             out.push(v.to_owned());
         }
     }
-    let attrs: Vec<&str> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let tag = n["localName"].as_str().unwrap_or_default();
-    let btn_input = tag == "input"
-        && attrs.chunks(2).any(|p| p[0] == "type" && p.len() == 2 && matches!(p[1].to_lowercase().as_str(), "button" | "submit" | "reset" | "image"));
-    for p in attrs.chunks(2).filter(|p| p.len() == 2) {
-        if matches!(p[0], "aria-label" | "title" | "alt") || (p[0] == "value" && btn_input) {
-            out.push(p[1].to_owned());
+    let attrs = f.attrs(at);
+    let btn_input = f.tag(at) == "input"
+        && attrs.iter().any(|(k, v)| *k == "type" && matches!(v.to_lowercase().as_str(), "button" | "submit" | "reset" | "image"));
+    for (k, v) in attrs {
+        if matches!(k, "aria-label" | "title" | "alt") || (k == "value" && btn_input) {
+            out.push(v.to_owned());
         }
     }
-    let mut t = String::new();
-    text_of(n, deep, &mut t);
-    out.push(t);
+    out.push(f.text(at, deep));
     Ok(())
 }
 
@@ -445,67 +568,60 @@ struct Under {
     opaque: Option<String>,
 }
 
-fn is_frame(n: &Value) -> bool {
-    matches!(n["localName"].as_str(), Some("iframe" | "frame" | "embed" | "object"))
-}
+/// Most elements a click's walk reads, from the hit up to what acts on it
+/// (deep app layouts nest a few dozen levels).
+const WALK_MAX: usize = 64;
 
-fn attr<'a>(n: &'a Value, name: &str) -> Option<&'a str> {
-    let a: Vec<&str> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    a.chunks(2).find(|p| p.len() == 2 && p[0] == name).map(|p| p[1])
-}
-
-fn frame_label(n: &Value) -> String {
-    let src = attr(n, "src").or_else(|| attr(n, "data")).unwrap_or_default();
-    let host = url::Url::parse(src).ok().and_then(|u| u.host_str().map(str::to_owned));
-    format!("an embedded page from {}", host.unwrap_or_else(|| "another site".to_owned()))
-}
-
-/// What a click at (x, y) would hit and every name along the way from the
-/// target down to it. Fails if any of it can't be read.
+/// What a click at (x, y) would hit: the names of every element from the
+/// hit up to the nearest one that acts on a click (inclusive), plus the
+/// target's own when the hit isn't inside it. With nothing actionable up to
+/// the document root, every element on the way is read. Fails if any of it
+/// can't be read, or the walk passes `WALK_MAX` elements without finding
+/// anything actionable.
 async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<Under> {
     let hit = hit_at(h, x, y).await?;
-    let d = h
-        .cdp
-        .call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": target, "depth": -1, "pierce": true }))
-        .await?;
-    let root = &d["node"];
-    let mut path = Vec::new();
+    let f = Flat::capture(h).await?;
+    let Some(mut at) = f.find(hit) else { bail!("the node under the click isn't in the document") };
+    // A pseudo-element (::before icon) is part of its parent element.
+    while f.is_pseudo(at) {
+        at = f.parent(at).ok_or_else(|| anyhow!("pseudo-element without a parent"))?;
+    }
+    let opaque = f.opaque_frame(at).then(|| f.frame_label(at));
     let mut names = Vec::new();
-    let mut opaque = None;
-    if path_to(root, hit, &mut path) {
-        // A pseudo-element (::before icon) is part of its parent element.
-        while path.len() > 1 && path.last().is_some_and(|n| n["pseudoType"].is_string()) {
-            path.pop();
+    let mut read_target = false;
+    let mut under_target = false;
+    let mut walked = 0;
+    let mut cur = Some(at);
+    let mut reading = true;
+    let mut steps = 0usize;
+    while let Some(n) = cur {
+        steps += 1;
+        if steps > 1_000_000 {
+            bail!("the document's tree doesn't end");
         }
-        let last = path.len() - 1;
-        for (i, n) in path.iter().enumerate() {
-            names_of(h, n, i == last, &mut names).await?;
+        under_target |= f.backend(n) == target;
+        if reading && f.kind(n) == 1 {
+            if walked == WALK_MAX {
+                bail!("nothing that acts on the click within {WALK_MAX} elements");
+            }
+            let act = f.actionable(n);
+            // The hit and what acts on the click: their whole text; between
+            // them, each element's own text.
+            names_of(h, &f, n, walked == 0 || act, &mut names).await?;
+            read_target |= f.backend(n) == target;
+            walked += 1;
+            // Above this the click means this element: keep walking only to
+            // learn whether the hit is inside the target.
+            reading = !act;
         }
-        let end = path[last];
-        if is_frame(end) && !end["contentDocument"].is_object() {
-            opaque = Some(frame_label(end));
-        }
-    } else {
-        // Not under the target (a label for it, or something that now covers
-        // it): what is clicked is the hit, so read it. Fail closed.
-        names_of(h, root, true, &mut names).await?;
-        let doc = h.cdp.call(Some(&h.session), "DOM.getDocument", json!({ "depth": -1, "pierce": true })).await?;
-        let mut hp = Vec::new();
-        if !path_to(&doc["root"], hit, &mut hp) {
-            bail!("the node under the click isn't in the document");
-        }
-        // A pseudo-element is part of its parent element.
-        while hp.len() > 1 && hp.last().is_some_and(|n| n["pseudoType"].is_string()) {
-            hp.pop();
-        }
-        let last = hp.len() - 1;
-        for (i, n) in hp.iter().enumerate().skip(last.saturating_sub(4)) {
-            names_of(h, n, i == last, &mut names).await?;
-        }
-        let end = hp[last];
-        if is_frame(end) && !end["contentDocument"].is_object() {
-            opaque = Some(frame_label(end));
-        }
+        cur = f.parent(n);
+    }
+    if !read_target && !under_target {
+        // Not under the target (a label for it, or something that now
+        // covers it): the hit is what is clicked, but the agent asked for
+        // the target, so its names count too.
+        let t = f.find(target).ok_or_else(|| anyhow!("the target isn't in the document"))?;
+        names_of(h, &f, t, true, &mut names).await?;
     }
     names.retain(|n| !n.trim().is_empty());
     Ok(Under { hit, names, opaque })
