@@ -75,9 +75,25 @@ pub fn login_lines(r: &Value) -> Vec<String> {
     lines
 }
 
-/// Output lines of a `wait_human` result: the outcome, then where the tab ended up.
+/// Output lines of a `wait_human` result: the outcome, where the tab ended
+/// up, that refs were reset, then any notes.
 pub fn wait_lines(r: &Value) -> Vec<String> {
-    vec![s(&r["outcome"]).to_owned(), format!("{}  {}", s(&r["url"]), s(&r["title"]))]
+    let mut lines = vec![
+        s(&r["outcome"]).to_owned(),
+        format!("{}  {}", s(&r["url"]), s(&r["title"])),
+        "refs were reset (the tab was reopened): take a snapshot before acting".to_owned(),
+    ];
+    if r["notified"].as_bool() == Some(false) {
+        lines.push(
+            "note: the owner had no notification to answer (none could be shown, or they dismissed it); \
+             the handoff ended when they closed the window or at the timeout"
+                .to_owned(),
+        );
+    }
+    if let Some(w) = r["warning"].as_str() {
+        lines.push(format!("warning: {w}"));
+    }
+    lines
 }
 
 /// Output lines of an `op_check` result: one line per item, then its warning.
@@ -106,6 +122,20 @@ mod tests {
         assert_eq!(login_lines(&nh), ["needs_human: push prompt", "item: G", "steps: username"]);
         let nm = json!({"status": "no_match", "reason": "2 items match", "steps": [], "candidates": ["A", "B"]});
         assert_eq!(login_lines(&nm), ["no_match: 2 items match", "candidates: A, B"]);
+    }
+
+    #[test]
+    fn wait_lines_say_refs_were_reset() {
+        let r = json!({"outcome": "done", "url": "https://x.test/", "title": "X", "notified": true});
+        assert_eq!(
+            wait_lines(&r),
+            ["done", "https://x.test/  X", "refs were reset (the tab was reopened): take a snapshot before acting"]
+        );
+        let r = json!({"outcome": "closed", "url": "u", "title": "T", "notified": false, "warning": "w"});
+        let lines = wait_lines(&r);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(lines[3].starts_with("note: the owner had no notification"), "{lines:?}");
+        assert_eq!(lines[4], "warning: w");
     }
 
     #[test]

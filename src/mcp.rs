@@ -31,7 +31,7 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
         {"name":"close","description":"Close a tab when you are done with it.",
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
-        {"name":"login","description":"Sign the tab in with the matching login from the owner's 1Password. Returns logged_in, needs_human (tell the owner why) or no_match (pick one of candidates with item). Never returns secrets.",
+        {"name":"login","description":"Sign the tab in with the matching login from the owner's 1Password. Returns logged_in, needs_human (call wait_human with the reason) or no_match (pick one of candidates with item). Never returns secrets.",
          "inputSchema":{"type":"object","properties":{"tab":tab,"item":{"type":"string","description":"Item title, only to choose between candidates."}},"required":["tab"]}},
         {"name":"wait_human","description":"Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. Say why in reason.",
          "inputSchema":{"type":"object","properties":{"tab":tab,"reason":{"type":"string","description":"Why you need them, in a sentence."},

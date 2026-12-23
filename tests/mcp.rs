@@ -130,6 +130,7 @@ fn initialize_and_list() {
     assert_eq!(wh["inputSchema"]["required"], json!(["tab", "reason"]));
     let login = tools.iter().find(|t| t["name"] == "login").unwrap();
     assert_eq!(login["inputSchema"]["required"], json!(["tab"]));
+    assert!(login["description"].as_str().unwrap().contains("needs_human (call wait_human with the reason)"), "{login}");
     assert!(login["inputSchema"]["properties"]["item"].is_object());
     let act = tools.iter().find(|t| t["name"] == "act").unwrap();
     assert_eq!(act["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap().len(), 5);
