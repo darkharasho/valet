@@ -96,6 +96,8 @@ async fn wait(pool: &BrowserPool, n: &Notifier, profile: &str, body: &str, timeo
                 _ => asking = false,
             },
             _ = tick.tick() => {
+                // Session cookies die with the window if the owner closes it.
+                pool.remember_session_cookies(profile).await;
                 if pool.visible_closed(profile).await {
                     return "closed".into();
                 }

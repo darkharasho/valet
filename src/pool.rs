@@ -9,7 +9,7 @@ use base64::Engine;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -193,6 +193,17 @@ struct Saved {
     /// The tab's lock, kept so a tab that comes back is still held by
     /// whoever held (or waited for) it before.
     op_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The page's sessionStorage as (origin, JSON entries), carried into
+    /// the reopened page when it loads the same origin.
+    storage: Option<(String, String)>,
+}
+
+/// A page `reopen_into` opened for a tab, before it loads.
+struct Reopened {
+    session: String,
+    url: String,
+    target: String,
+    storage: Option<(String, String)>,
 }
 
 /// Marks a profile as being relaunched by `show`/`hide` until dropped.
@@ -260,6 +271,11 @@ pub struct BrowserPool {
     /// Profile -> target Valet last brought to front (tests read it: a
     /// headless page reports "visible" whether in front or not).
     front: Mutex<HashMap<String, String>>,
+    /// Shown profiles -> their session cookies as last polled, for a
+    /// shown browser the owner closed (see `remember_session_cookies`).
+    saved_cookies: Mutex<HashMap<String, Vec<Value>>>,
+    /// Test hook: drop session cookies at launch, as a desktop Chrome does.
+    drop_session_cookies: AtomicBool,
 }
 
 /// A profile's handoff lock; the value is the outcome of the handoff that
@@ -358,6 +374,97 @@ const REOPEN_SETTLE: Duration = Duration::from_secs(15);
 /// How long `tabs` waits for one tab to report its URL and title.
 const TAB_INFO_WAIT: Duration = Duration::from_secs(2);
 
+/// Every cookie of the browser, or None if it didn't answer.
+async fn read_cookies(cdp: &Cdp) -> Option<Vec<Value>> {
+    let r = tokio::time::timeout(Duration::from_secs(3), cdp.call(None, "Storage.getCookies", json!({}))).await;
+    match r {
+        Ok(Ok(v)) => Some(v["cookies"].as_array().cloned().unwrap_or_default()),
+        _ => None,
+    }
+}
+
+/// A cookie from `Storage.getCookies` as `Storage.setCookies` takes it.
+fn cookie_param(c: &Value, expires: bool) -> Value {
+    let mut p = serde_json::Map::new();
+    for k in
+        ["name", "value", "domain", "path", "secure", "httpOnly", "sameSite", "priority", "sourceScheme", "sourcePort", "partitionKey"]
+    {
+        if !c[k].is_null() {
+            p.insert(k.to_owned(), c[k].clone());
+        }
+    }
+    if expires {
+        p.insert("expires".to_owned(), c["expires"].clone());
+    }
+    Value::Object(p)
+}
+
+/// A session cookie (no expiry), ready to set again.
+fn session_cookie_param(c: &Value) -> Option<Value> {
+    (c["session"].as_bool() == Some(true)).then(|| cookie_param(c, false))
+}
+
+/// A cookie with an expiry, ready to set again (test hook only).
+fn persistent_cookie_param(c: &Value) -> Option<Value> {
+    (c["session"].as_bool() == Some(false)).then(|| cookie_param(c, true))
+}
+
+/// The browser's session cookies, ready to set again (empty on failure).
+async fn session_cookies(cdp: &Cdp) -> Vec<Value> {
+    read_cookies(cdp).await.unwrap_or_default().iter().filter_map(session_cookie_param).collect()
+}
+
+/// sessionStorage of a tab's page as (origin, JSON entries), read in an
+/// isolated world (the page's own JS can't interfere). Best effort.
+async fn session_storage(cdp: &Cdp, session: &str) -> Option<(String, String)> {
+    let read = async {
+        let tree = cdp.call(Some(session), "Page.getFrameTree", json!({})).await.ok()?;
+        let frame = tree["frameTree"]["frame"]["id"].as_str()?.to_owned();
+        let w = cdp
+            .call(Some(session), "Page.createIsolatedWorld", json!({ "frameId": frame, "worldName": "valet-storage" }))
+            .await
+            .ok()?;
+        let ctx = w["executionContextId"].as_i64()?;
+        let v = cdp
+            .call(
+                Some(session),
+                "Runtime.evaluate",
+                json!({ "expression": "(() => { try { if (!sessionStorage.length) return null; \
+                    return [location.origin, JSON.stringify(Object.entries(sessionStorage))]; } catch (e) { return null; } })()",
+                    "contextId": ctx, "returnByValue": true }),
+            )
+            .await
+            .ok()?;
+        let a = v["result"]["value"].as_array()?;
+        let (origin, items) = (a.first()?.as_str()?, a.get(1)?.as_str()?);
+        (items.len() <= STORAGE_MAX && origin.starts_with("http")).then(|| (origin.to_owned(), items.to_owned()))
+    };
+    tokio::time::timeout(Duration::from_secs(2), read).await.ok().flatten()
+}
+
+/// Largest sessionStorage (JSON) carried across a relaunch.
+const STORAGE_MAX: usize = 2 << 20;
+
+/// Have the page's next document on `origin` start with `items` in its
+/// sessionStorage. Returns the script id to remove once it has loaded.
+async fn restore_storage_script(cdp: &Cdp, session: &str, origin: &str, items: &str) -> Option<String> {
+    let source = format!(
+        "(() => {{ if (window !== window.top || location.origin !== {o}) return; \
+         try {{ for (const [k, v] of JSON.parse({i})) sessionStorage.setItem(k, v); }} catch (e) {{}} }})()",
+        o = serde_json::to_string(origin).ok()?,
+        i = serde_json::to_string(items).ok()?,
+    );
+    let r = cdp
+        .call(
+            Some(session),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source, "worldName": "valet-storage" }),
+        )
+        .await
+        .ok()?;
+    r["identifier"].as_str().map(str::to_owned)
+}
+
 fn tab_num(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
 }
@@ -377,6 +484,8 @@ impl BrowserPool {
             fail_launches: AtomicUsize::new(0),
             handoff_locks: Mutex::new(HashMap::new()),
             front: Mutex::new(HashMap::new()),
+            saved_cookies: Mutex::new(HashMap::new()),
+            drop_session_cookies: AtomicBool::new(false),
         }
     }
 
@@ -397,6 +506,13 @@ impl BrowserPool {
     #[doc(hidden)]
     pub fn fail_next_launches(&self, n: usize) {
         self.fail_launches.store(n, Ordering::SeqCst);
+    }
+
+    /// Test hook: every launch drops the profile's session cookies, as a
+    /// desktop Chrome does at startup (headless keeps them).
+    #[doc(hidden)]
+    pub fn drop_session_cookies_at_launch(&self, on: bool) {
+        self.drop_session_cookies.store(on, Ordering::SeqCst);
     }
 
     fn is_swapping(&self, profile: &str) -> bool {
@@ -446,7 +562,7 @@ impl BrowserPool {
             };
             match live {
                 Some(e) => self.reopen_into(profile, &e, &plan, false).await?,
-                None => self.open_plan(profile, self.display, false, &plan).await?,
+                None => self.open_plan(profile, self.display, false, &plan, &[]).await?,
             }
         }
         self.recovery.lock().unwrap().remove(profile);
@@ -506,6 +622,7 @@ impl BrowserPool {
                         url: t.url.clone(),
                         next_ref: t.next_ref,
                         op_lock: t.op_lock.clone(),
+                        storage: None,
                     });
                 }
                 inner.dead.insert(id, profile.to_owned());
@@ -559,6 +676,11 @@ impl BrowserPool {
         } else {
             None
         };
+        if self.drop_session_cookies.load(Ordering::SeqCst) {
+            let kept: Vec<Value> = read_cookies(&cdp).await.unwrap_or_default().iter().filter_map(persistent_cookie_param).collect();
+            cdp.call(None, "Storage.clearCookies", json!({})).await?;
+            cdp.call(None, "Storage.setCookies", json!({ "cookies": kept })).await?;
+        }
         let stub_passkeys = display != Display::Visible;
         let entry = Arc::new(Entry { cdp, browser: Mutex::new(Some(browser)), ua, stub_passkeys, handoff, display });
         self.browsers.lock().unwrap().insert(profile.to_owned(), entry.clone());
@@ -1278,7 +1400,9 @@ impl BrowserPool {
 
     /// Relaunch the profile's browser on the handoff display (normally the
     /// owner's desktop), reopening every tab at its URL under the same id.
-    /// Cookies and storage carry over; in-page state does not.
+    /// Cookies (session ones carried across explicitly) and storage
+    /// (sessionStorage per tab, best effort) carry over; in-page state
+    /// does not.
     pub async fn show(&self, profile: &str) -> Result<()> {
         self.relaunch(profile, self.handoff_display, true).await
     }
@@ -1313,6 +1437,21 @@ impl BrowserPool {
     /// True between `show` and `hide`.
     pub fn shown(&self, profile: &str) -> bool {
         self.shown.lock().unwrap().contains_key(profile)
+    }
+
+    /// Note the shown browser's session cookies, so they survive the owner
+    /// closing the window (`hide` then has no browser to read them from).
+    pub async fn remember_session_cookies(&self, profile: &str) {
+        if !self.shown(profile) {
+            return;
+        }
+        let entry = self.browsers.lock().unwrap().get(profile).cloned();
+        let Some(e) = entry.filter(|e| e.handoff && e.alive()) else { return };
+        let Some(cookies) = read_cookies(&e.cdp).await else { return };
+        let session: Vec<Value> = cookies.iter().filter_map(session_cookie_param).collect();
+        if self.shown(profile) {
+            self.saved_cookies.lock().unwrap().insert(profile.to_owned(), session);
+        }
     }
 
     /// True when the profile is shown but its shown browser has exited
@@ -1404,6 +1543,7 @@ impl BrowserPool {
         // What to reopen: the live tabs at their current URLs, plus the
         // tabs of a shown browser that died (unless closed since).
         let mut plan: Vec<Saved> = Vec::new();
+        let mut sessions: Vec<String> = Vec::new();
         if let Some(e) = &old {
             let reported: HashMap<String, String> =
                 match tokio::time::timeout(Duration::from_secs(5), e.cdp.call(None, "Target.getTargets", json!({})))
@@ -1425,9 +1565,29 @@ impl BrowserPool {
             let inner = self.state.inner.lock().unwrap();
             for (id, t) in inner.tabs.iter().filter(|(_, t)| t.profile == profile && Arc::ptr_eq(&t.cdp, &e.cdp)) {
                 let url = reported.get(&t.target).cloned().unwrap_or_else(|| t.url.clone());
-                plan.push(Saved { id: id.clone(), url, next_ref: t.next_ref, op_lock: t.op_lock.clone() });
+                plan.push(Saved {
+                    id: id.clone(),
+                    url,
+                    next_ref: t.next_ref,
+                    op_lock: t.op_lock.clone(),
+                    storage: None,
+                });
+                sessions.push(t.session.clone());
             }
         }
+        // Session cookies and sessionStorage live only in the running
+        // browser (a desktop Chrome drops session cookies at startup): read
+        // them now, write them back into the new one. A shown browser the
+        // owner closed left its cookies from the last poll (`remember_session_cookies`).
+        let cookies = match &old {
+            Some(e) => {
+                for (s, session) in plan.iter_mut().zip(&sessions) {
+                    s.storage = session_storage(&e.cdp, session).await;
+                }
+                session_cookies(&e.cdp).await
+            }
+            None => self.saved_cookies.lock().unwrap().get(profile).cloned().unwrap_or_default(),
+        };
         let shown_rec = self.shown.lock().unwrap().get(profile).cloned();
         let recovery = self.recovery.lock().unwrap().get(profile).cloned();
         for rec in [shown_rec, recovery].into_iter().flatten() {
@@ -1443,6 +1603,7 @@ impl BrowserPool {
             // Nothing running and nothing to bring back.
             self.shown.lock().unwrap().remove(profile);
             self.recovery.lock().unwrap().remove(profile);
+            self.saved_cookies.lock().unwrap().remove(profile);
             return Ok(());
         }
         // Where to go back to if the new display won't start.
@@ -1457,9 +1618,9 @@ impl BrowserPool {
             }
             Self::close_entry(&e).await;
         }
-        if let Err(err) = self.open_plan(profile, display, handoff, &plan).await {
+        if let Err(err) = self.open_plan(profile, display, handoff, &plan, &cookies).await {
             // Best effort: back on the display it came from, same tab ids.
-            if self.open_plan(profile, prev.0, prev.1, &plan).await.is_err() {
+            if self.open_plan(profile, prev.0, prev.1, &plan, &cookies).await.is_err() {
                 // Nothing runs now: the tabs wait, tombstoned, for the next
                 // access (`open`, `hide`, any tab command) to reopen them.
                 {
@@ -1476,6 +1637,7 @@ impl BrowserPool {
             return Err(err);
         }
         self.recovery.lock().unwrap().remove(profile);
+        self.saved_cookies.lock().unwrap().remove(profile);
         let mut shown = self.shown.lock().unwrap();
         if handoff {
             let inner = self.state.inner.lock().unwrap();
@@ -1487,6 +1649,7 @@ impl BrowserPool {
                         url: t.url.clone(),
                         next_ref: t.next_ref,
                         op_lock: t.op_lock.clone(),
+                        storage: None,
                     })
                 })
                 .collect();
@@ -1500,8 +1663,22 @@ impl BrowserPool {
     /// Launch on `display` and reopen `plan` there (see `relaunch`). On
     /// failure the new browser is closed again; tabs already rebound to it
     /// stay registered, so a second attempt can rebind them.
-    async fn open_plan(&self, profile: &str, display: Display, handoff: bool, plan: &[Saved]) -> Result<()> {
+    async fn open_plan(
+        &self,
+        profile: &str,
+        display: Display,
+        handoff: bool,
+        plan: &[Saved],
+        cookies: &[Value],
+    ) -> Result<()> {
         let entry = self.launch_entry(profile, display, handoff).await?;
+        if !cookies.is_empty() {
+            // Before any page loads, so the first requests carry them.
+            let set = entry.cdp.call(None, "Storage.setCookies", json!({ "cookies": cookies }));
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), set).await, Ok(Ok(_))) {
+                eprintln!("valet: couldn't carry session cookies into the relaunched browser");
+            }
+        }
         let r = self.reopen_into(profile, &entry, plan, true).await;
         if r.is_err() {
             {
@@ -1522,7 +1699,7 @@ impl BrowserPool {
     async fn reopen_into(&self, profile: &str, entry: &Arc<Entry>, plan: &[Saved], fresh: bool) -> Result<()> {
         let start = if fresh { Some(Self::adopt_start_page(entry).await?) } else { None };
         let mut start_used = false;
-        let mut opened: Vec<(String, String, String)> = Vec::new(); // (session, url, target)
+        let mut opened: Vec<Reopened> = Vec::new();
         for (i, s) in plan.iter().enumerate() {
             let target = if let (0, Some(start)) = (i, &start) {
                 start.clone()
@@ -1537,7 +1714,7 @@ impl BrowserPool {
             let is_start = start.as_deref() == Some(target.as_str());
             if self.rebind(profile, entry, s, &target, session.clone(), frame, &url) {
                 start_used |= is_start;
-                opened.push((session, url, target.clone()));
+                opened.push(Reopened { session, url, target: target.clone(), storage: s.storage.clone() });
             } else if !is_start {
                 let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
             }
@@ -1550,21 +1727,31 @@ impl BrowserPool {
         // Load them all at once, waiting a bounded time for them to settle.
         let end = Instant::now() + REOPEN_SETTLE.min(self.settle_max);
         let mut loads = Vec::new();
-        for (session, url, _) in opened.iter().filter(|(_, u, _)| u != "about:blank") {
-            let (cdp, session, url) = (entry.cdp.clone(), session.clone(), url.clone());
+        for o in opened.iter().filter(|o| o.url != "about:blank") {
+            let (cdp, session, url) = (entry.cdp.clone(), o.session.clone(), o.url.clone());
+            let storage = o.storage.clone().filter(|(origin, _)| origin_of(&url) == *origin);
             loads.push(tokio::spawn(async move {
+                let restore = match storage {
+                    Some((origin, items)) => restore_storage_script(&cdp, &session, &origin, &items).await,
+                    None => None,
+                };
                 if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
                     let _ = crate::settle::wait(&cdp, &session, end.saturating_duration_since(Instant::now())).await;
+                }
+                if let Some(id) = restore {
+                    let _ = cdp
+                        .call(Some(&session), "Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": id }))
+                        .await;
                 }
             }));
         }
         for l in loads {
             let _ = l.await;
         }
-        if let Some((session, _, target)) = opened.first().filter(|_| fresh)
-            && entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await.is_ok()
+        if let Some(o) = opened.first().filter(|_| fresh)
+            && entry.cdp.call(Some(&o.session), "Page.bringToFront", json!({})).await.is_ok()
         {
-            self.front.lock().unwrap().insert(profile.to_owned(), target.clone());
+            self.front.lock().unwrap().insert(profile.to_owned(), o.target.clone());
         }
         Ok(())
     }
@@ -1618,6 +1805,7 @@ impl BrowserPool {
             inner.dead.clear();
         }
         self.shown.lock().unwrap().clear();
+        self.saved_cookies.lock().unwrap().clear();
         for e in entries {
             Self::close_entry(&e).await;
         }

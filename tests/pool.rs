@@ -892,6 +892,37 @@ async fn show_hide_keeps_tab_ids_and_urls() {
 }
 
 #[tokio::test]
+async fn show_hide_keeps_session_cookies_and_storage() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-session";
+    // As on the desktop: a relaunched Chrome starts without session cookies.
+    pool.drop_session_cookies_at_launch(true);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        // A session cookie (no expiry) lives only in the running browser.
+        eval(&pool, "t1", "document.cookie = 'sid=abc; path=/'").await?;
+        eval(&pool, "t1", "sessionStorage.setItem('step', 'two')").await?;
+        pool.show(p).await?;
+        assert_eq!(eval(&pool, "t1", "document.cookie").await?, json!("sid=abc"), "after show");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.getItem('step')").await?, json!("two"), "after show");
+        // The owner signs in meanwhile: a new session cookie in the shown browser.
+        eval(&pool, "t1", "document.cookie = 'auth=ok; path=/'").await?;
+        pool.hide(p).await?;
+        assert_eq!(eval(&pool, "t1", "document.cookie").await?, json!("sid=abc; auth=ok"), "after hide");
+        assert_eq!(eval(&pool, "t1", "sessionStorage.getItem('step')").await?, json!("two"), "after hide");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
 async fn show_waits_for_tab_lock() {
     if common::chrome_or_skip().is_none() {
         return;

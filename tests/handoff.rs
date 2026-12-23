@@ -258,3 +258,49 @@ async fn waited_tab_is_brought_to_front() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+async fn eval(pool: &BrowserPool, tab: &str, expr: &str) -> anyhow::Result<serde_json::Value> {
+    let h = pool.tab_handle(tab).await?;
+    let v = h
+        .cdp
+        .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({"expression": expr, "returnByValue": true}))
+        .await?;
+    Ok(v["result"]["value"].clone())
+}
+
+#[tokio::test]
+async fn session_cookie_survives_closing_the_window() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = Arc::new(pool());
+    // As on the desktop: a relaunched Chrome starts without session cookies.
+    pool.drop_session_cookies_at_launch(true);
+    let rig = Rig::new("sleep:60");
+    let p = "ho-closed-cookie";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let (pl, n) = (pool.clone(), rig.notifier());
+        let task = tokio::spawn(async move { wait_human(&pl, &n, "t1", "2FA", Duration::from_secs(60)).await });
+        let end = Instant::now() + Duration::from_secs(15);
+        while !pool.shown(p) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pool.shown(p), "never shown");
+        // The owner signs in (a session cookie), then closes the window.
+        eval(&pool, "t1", "document.cookie = 'auth=ok; path=/'").await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let pid = pool.browser_pid(p).expect("pid");
+        let _cleanup = KillGroup(Some(pid));
+        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status()?;
+        let res = tokio::time::timeout(Duration::from_secs(30), task).await???;
+        assert_eq!(res.outcome, "closed");
+        assert_eq!(eval(&pool, "t1", "document.cookie").await?, "auth=ok", "signed in after the window closed");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

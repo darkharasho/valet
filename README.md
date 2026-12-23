@@ -117,7 +117,7 @@ valet wait-human t1 "Approve the sign-in on your phone" --timeout 300
 
 Agents should call `wait_human` after a `needs_human` from `login`, then check the page again.
 
-**What a handoff does to the page.** Showing the browser relaunches the profile in a visible window, with its tabs reopened at their URLs under the same tab ids. Cookies and storage survive; a half-filled form may not. Hiding it afterwards relaunches it the same way.
+**What a handoff does to the page.** Showing the browser relaunches the profile in a visible window, with its tabs reopened at their URLs under the same tab ids. Cookies (session cookies too: Valet carries them across, including when the owner closes the window), local storage and each tab's sessionStorage survive; in-page state such as a half-filled form does not. Hiding it afterwards relaunches it the same way.
 
 **1Password in the window.** The visible window loads your own 1Password extension, so autofill and passkeys work. Out of sight, Valet answers passkey requests with "no passkey here"; in the visible window that stub is off, so your real passkeys are offered. One-time setup, once per profile:
 
