@@ -70,6 +70,7 @@ struct Ctx {
     audit: Option<Audit>,
     clients: ClientStore,
     notifier: Arc<Notifier>,
+    confirm: Option<actions::Confirm>,
     shutdown: Notify,
 }
 
@@ -181,6 +182,7 @@ pub async fn serve_full(
         .with_context(|| format!("cannot start: {} is not valid (fix or remove it)", cfg_path.display()))?;
     let vault = if cfg.onepassword.vault.is_empty() { "all vaults".to_string() } else { cfg.onepassword.vault.clone() };
     let loopback = cfg.onepassword.insecure_loopback_http;
+    let confirm = cfg.confirm.enabled.then(|| actions::Confirm::new(notifier.clone(), &cfg.confirm.all_words()));
     let mut op = match op_binary {
         Some(bin) => Op::new_with_binary(cfg.onepassword, bin),
         None => Op::new(cfg.onepassword),
@@ -233,6 +235,7 @@ pub async fn serve_full(
         audit,
         clients: ClientStore::new(clients_path()),
         notifier,
+        confirm,
         shutdown: Notify::new(),
     });
 
@@ -426,7 +429,7 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
             let action = p.action_name();
             *entry = AuditEntry::for_act(&entry.client, &p.tab, &p.r#ref, action, p.value.as_deref());
             entry.profile = pool.tab_profile(&p.tab);
-            let r = actions::act(pool, &p.tab, &p.r#ref, p.action, p.value.as_deref()).await?;
+            let r = actions::act(pool, &p.tab, &p.r#ref, p.action, p.value.as_deref(), ctx.confirm.as_ref()).await?;
             entry.url = Some(r.url.clone());
             entry.opened_tabs = Some(r.opened_tabs.clone());
             Ok(serde_json::to_value(r)?)

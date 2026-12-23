@@ -40,10 +40,54 @@ impl Default for OpConfig {
     }
 }
 
+/// Words that make a click need the owner's approval.
+pub const DEFAULT_RISKY_WORDS: &[&str] = &[
+    "publish",
+    "submit for review",
+    "send for review",
+    "release",
+    "roll out",
+    "rollout",
+    "deploy",
+    "delete",
+    "remove",
+    "pay",
+    "purchase",
+    "buy",
+    "place order",
+    "transfer",
+    "send money",
+];
+
+/// Ask the owner before clicking a button whose name reads as irreversible.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConfirmConfig {
+    pub enabled: bool,
+    /// Replaces the default list.
+    pub words: Vec<String>,
+    /// Added to the list.
+    pub extra_words: Vec<String>,
+}
+
+impl Default for ConfirmConfig {
+    fn default() -> Self {
+        Self { enabled: true, words: DEFAULT_RISKY_WORDS.iter().map(|s| s.to_string()).collect(), extra_words: Vec::new() }
+    }
+}
+
+impl ConfirmConfig {
+    /// The words to match: `words` then `extra_words`.
+    pub fn all_words(&self) -> Vec<String> {
+        self.words.iter().chain(&self.extra_words).cloned().collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Config {
     pub onepassword: OpConfig,
+    pub confirm: ConfirmConfig,
 }
 
 pub fn config_path() -> PathBuf {
@@ -85,5 +129,26 @@ mod tests {
 
         std::fs::write(&p, "not json").unwrap();
         assert!(load(&p).is_err());
+    }
+
+    #[test]
+    fn confirm_defaults_extra_and_disabled() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("config.json");
+        let c = load(&p).unwrap();
+        assert!(c.confirm.enabled);
+        let w = c.confirm.all_words();
+        assert!(w.contains(&"publish".to_string()) && w.contains(&"send money".to_string()));
+        assert_eq!(w.len(), DEFAULT_RISKY_WORDS.len());
+
+        std::fs::write(&p, r#"{"confirm":{"extra_words":["archive"]}}"#).unwrap();
+        let w = load(&p).unwrap().confirm.all_words();
+        assert!(w.contains(&"archive".to_string()) && w.contains(&"delete".to_string()));
+
+        std::fs::write(&p, r#"{"confirm":{"words":["zap"],"extra_words":["nuke"]}}"#).unwrap();
+        assert_eq!(load(&p).unwrap().confirm.all_words(), vec!["zap", "nuke"]);
+
+        std::fs::write(&p, r#"{"confirm":{"enabled":false}}"#).unwrap();
+        assert!(!load(&p).unwrap().confirm.enabled);
     }
 }

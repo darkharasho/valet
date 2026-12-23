@@ -5,8 +5,10 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
+use crate::notify::{Ask, Notifier};
 use crate::pool::{BrowserPool, TabHandle};
 use crate::snapshot;
 
@@ -278,13 +280,137 @@ async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action
     Ok(())
 }
 
-pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: Option<&str>) -> Result<ActResult> {
+/// How long the owner has to answer an approval.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+const NAME_MAX: usize = 80;
+
+/// Asks the owner before a click on a risky-looking element.
+#[derive(Debug, Clone)]
+pub struct Confirm {
+    notifier: Arc<Notifier>,
+    /// Normalised, padded with a space each side.
+    words: Vec<String>,
+}
+
+fn normalize(s: &str) -> String {
+    let mapped: String = s.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().to_lowercase();
+    mapped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+impl Confirm {
+    pub fn new(notifier: Arc<Notifier>, words: &[String]) -> Self {
+        let words = words.iter().map(|w| normalize(w)).filter(|w| !w.is_empty()).map(|w| format!(" {w} ")).collect();
+        Self { notifier, words }
+    }
+
+    /// Whole-word, case-insensitive match on the name with punctuation stripped.
+    pub fn is_risky(&self, name: &str) -> bool {
+        let n = format!(" {} ", normalize(name));
+        self.words.iter().any(|w| n.contains(w.as_str()))
+    }
+}
+
+/// The accessible name for `r` from snapshot text: the quoted name on its
+/// line, else the role.
+fn name_for_ref(snapshot: &str, r: &str) -> String {
+    let suffix = format!(" [{r}]");
+    let Some(line) = snapshot.lines().find(|l| l.ends_with(&suffix)) else {
+        return String::new();
+    };
+    let body = line[..line.len() - suffix.len()].trim_start().trim_start_matches("- ");
+    let role = body.split([' ', ':']).next().unwrap_or("");
+    if let Some(i) = body.find('"') {
+        let rest = &body[i..];
+        // Debug-quoted: find the closing unescaped quote.
+        let mut esc = false;
+        for (j, c) in rest.char_indices().skip(1) {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                return unescape(&rest[1..j]);
+            }
+        }
+    }
+    role.to_owned()
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('u') => {
+                // \u{XXXX}
+                let mut hex = String::new();
+                if it.next() == Some('{') {
+                    for h in it.by_ref() {
+                        if h == '}' {
+                            break;
+                        }
+                        hex.push(h);
+                    }
+                }
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                }
+            }
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+async fn require_approval(c: &Confirm, name: &str, h: &TabHandle) -> Result<()> {
+    let name: String = name.chars().take(NAME_MAX).collect();
+    let v = h
+        .cdp
+        .call(Some(&h.session), "Runtime.evaluate", json!({ "expression": "location.hostname", "returnByValue": true }))
+        .await?;
+    let host = v["result"]["value"].as_str().unwrap_or_default().to_owned();
+    let body = format!("{name} on {host}");
+    let ans = c
+        .notifier
+        .ask("Approve this action?", &body, &[("approve", "Approve"), ("deny", "Deny")], APPROVAL_TIMEOUT)
+        .await;
+    match ans {
+        Ask::Chose(a) if a == "approve" => Ok(()),
+        Ask::Unavailable => bail!("declined: the owner didn't approve \"{name}\" (no way to ask: notifications unavailable)"),
+        _ => bail!("declined: the owner didn't approve \"{name}\""),
+    }
+}
+
+pub async fn act(
+    pool: &BrowserPool,
+    tab: &str,
+    r: &str,
+    action: Action,
+    value: Option<&str>,
+    confirm: Option<&Confirm>,
+) -> Result<ActResult> {
     let _lock = pool.lock_tab(tab).await?;
     let h = pool.tab_handle(tab).await?;
     let node = pool.lookup_ref(tab, r)?;
     pool.verify_document(tab, &h).await?;
     if action == Action::Type && value.is_none() {
         bail!("bad_request: type needs value");
+    }
+    if action == Action::Click
+        && let Some(c) = confirm
+    {
+        let name = name_for_ref(&pool.last_snapshot_text(tab), r);
+        if c.is_risky(&name) {
+            require_approval(c, &name, &h).await?;
+        }
     }
     let res: Result<ActResult> = async {
         let before: HashSet<String> = pool.tabs().await?.into_iter().map(|t| t.tab).collect();
@@ -315,5 +441,30 @@ pub async fn act(pool: &BrowserPool, tab: &str, r: &str, action: Action, value: 
     match res {
         Ok(v) => Ok(v),
         Err(e) => Err(pool.fail(&h.profile, &h.cdp, e).await),
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+
+    #[test]
+    fn name_parsing() {
+        let snap = "- heading \"Hi\" [e1]\n  - button \"Say \\\"Pay\\\" now\" [e2]\n- button [e3]";
+        assert_eq!(name_for_ref(snap, "e2"), "Say \"Pay\" now");
+        assert_eq!(name_for_ref(snap, "e3"), "button");
+        assert_eq!(name_for_ref(snap, "e9"), "");
+    }
+
+    #[test]
+    fn matching() {
+        let words: Vec<String> = crate::config::DEFAULT_RISKY_WORDS.iter().map(|s| s.to_string()).collect();
+        let c = Confirm::new(Arc::new(Notifier::disabled()), &words);
+        assert!(c.is_risky("Publish app"));
+        assert!(c.is_risky("DELETE!"));
+        assert!(c.is_risky("Submit-for-review now"));
+        assert!(!c.is_risky("Repayment info"));
+        assert!(!c.is_risky("Next"));
+        assert!(!c.is_risky("Payment"));
     }
 }

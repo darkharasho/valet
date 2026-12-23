@@ -33,7 +33,7 @@ async fn click_link_navigates() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let res = act(&pool, "t1", &find_ref(&s.text, "link \"Docs\""), Action::Click, None).await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "link \"Docs\""), Action::Click, None, None).await?;
         assert!(res.url.ends_with("/b"), "{}", res.url);
         assert!(res.diff.contains("+ - heading \"Page B\""), "{}", res.diff);
         Ok(())
@@ -57,13 +57,13 @@ async fn type_and_select() {
         let s = pool.snapshot("t1").await?;
         let t = find_ref(&s.text, "textbox \"Name\"");
         let c = find_ref(&s.text, "combobox \"Country\"");
-        let res = act(&pool, "t1", &t, Action::Type, Some("hello")).await?;
+        let res = act(&pool, "t1", &t, Action::Type, Some("hello"), None).await?;
         assert!(res.diff.contains("value=\"hello\""), "{}", res.diff);
-        let res = act(&pool, "t1", &c, Action::Select, Some("Canada")).await?;
+        let res = act(&pool, "t1", &c, Action::Select, Some("Canada"), None).await?;
         assert!(res.diff.contains("value=\"Canada\""), "{}", res.diff);
-        let e = act(&pool, "t1", &c, Action::Select, Some("Mars")).await.unwrap_err();
+        let e = act(&pool, "t1", &c, Action::Select, Some("Mars"), None).await.unwrap_err();
         assert!(e.to_string().starts_with("bad_request: no option \"Mars\""), "{e}");
-        let e = act(&pool, "t1", &t, Action::Type, None).await.unwrap_err();
+        let e = act(&pool, "t1", &t, Action::Type, None, None).await.unwrap_err();
         assert!(e.to_string().starts_with("bad_request:"), "{e}");
         Ok(())
     }
@@ -81,7 +81,7 @@ async fn alert_is_dismissed() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None, None).await?;
         let d = res.dialog.expect("dialog");
         assert_eq!((d.kind.as_str(), d.message.as_str(), d.accepted), ("alert", "hi", true));
         tokio::time::timeout(std::time::Duration::from_secs(5), pool.snapshot("t1")).await??;
@@ -104,7 +104,7 @@ async fn confirm_is_cancelled() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None, None).await?;
         let d = res.dialog.expect("dialog");
         assert_eq!((d.kind.as_str(), d.accepted), ("confirm", false));
         assert!(res.diff.contains("heading \"false\""), "{}", res.diff);
@@ -129,9 +129,9 @@ async fn stale_and_unknown_ref() {
         let s = pool.snapshot("t1").await?;
         let link = find_ref(&s.text, "link \"Docs\"");
         pool.navigate("t1", &format!("{base}/b")).await?;
-        let e = act(&pool, "t1", &link, Action::Click, None).await.unwrap_err();
+        let e = act(&pool, "t1", &link, Action::Click, None, None).await.unwrap_err();
         assert!(e.to_string().starts_with("stale_ref:"), "{e}");
-        let e = act(&pool, "t1", "e999", Action::Click, None).await.unwrap_err();
+        let e = act(&pool, "t1", "e999", Action::Click, None, None).await.unwrap_err();
         assert!(e.to_string().starts_with("stale_ref:"), "{e}");
         Ok(())
     }
@@ -152,7 +152,7 @@ async fn target_blank_opens_tab() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let res = act(&pool, "t1", &find_ref(&s.text, "link \"New\""), Action::Click, None).await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "link \"New\""), Action::Click, None, None).await?;
         assert_eq!(res.opened_tabs, vec!["t2".to_string()]);
         assert!(pool.tabs().await?.iter().any(|t| t.tab == "t2"));
         Ok(())
@@ -176,18 +176,18 @@ async fn upload_and_scroll() {
         let s = pool.snapshot("t1").await?;
         let f = s.text.lines().find(|l| l.contains("[e") && !l.contains("Bottom")).map(|l| l[l.rfind(" [").unwrap() + 2..l.len() - 1].to_owned());
         let f = f.expect("file input ref");
-        let e = act(&pool, "t1", &f, Action::Upload, Some("/nonexistent")).await.unwrap_err();
+        let e = act(&pool, "t1", &f, Action::Upload, Some("/nonexistent"), None).await.unwrap_err();
         assert!(e.to_string().starts_with("bad_request:"), "{e}");
         // Relative paths would resolve against the daemon's cwd: refused,
         // even when such a file exists there.
         assert!(std::path::Path::new("Cargo.toml").is_file());
-        let e = act(&pool, "t1", &f, Action::Upload, Some("Cargo.toml")).await.unwrap_err();
+        let e = act(&pool, "t1", &f, Action::Upload, Some("Cargo.toml"), None).await.unwrap_err();
         assert_eq!(e.to_string(), "bad_request: upload path must be absolute");
         let tmp = tempfile::NamedTempFile::new()?;
-        act(&pool, "t1", &f, Action::Upload, Some(tmp.path().to_str().unwrap())).await?;
+        act(&pool, "t1", &f, Action::Upload, Some(tmp.path().to_str().unwrap()), None).await?;
         let b = find_ref(&s.text, "button \"Bottom\"");
-        act(&pool, "t1", &b, Action::Scroll, None).await?;
-        act(&pool, "t1", &b, Action::Scroll, Some("down")).await?;
+        act(&pool, "t1", &b, Action::Scroll, None, None).await?;
+        act(&pool, "t1", &b, Action::Scroll, Some("down"), None).await?;
         Ok(())
     }
     .await;
@@ -208,7 +208,7 @@ async fn covered_click_fails() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let e = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None).await.unwrap_err();
+        let e = act(&pool, "t1", &find_ref(&s.text, "button \"Go\""), Action::Click, None, None).await.unwrap_err();
         assert!(e.to_string().starts_with("bad_request: element is covered by div#ov"), "{e}");
         let s2 = pool.snapshot("t1").await?;
         assert!(s2.text.contains("heading \"none\""), "{}", s2.text);
@@ -228,7 +228,7 @@ async fn type_replaces_contenteditable() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        act(&pool, "t1", &find_ref(&s.text, "textbox \"Ed\""), Action::Type, Some("new")).await?;
+        act(&pool, "t1", &find_ref(&s.text, "textbox \"Ed\""), Action::Type, Some("new"), None).await?;
         let h = pool.tab_handle("t1").await?;
         let v = h
             .cdp
@@ -270,7 +270,7 @@ async fn act_after_js_navigation_is_stale() {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         // The map still resolves the ref; only the loaderId check can stop it.
         assert!(pool.lookup_ref("t1", &link).is_ok());
-        let e = act(&pool, "t1", &link, Action::Click, None).await.unwrap_err();
+        let e = act(&pool, "t1", &link, Action::Click, None, None).await.unwrap_err();
         assert!(e.to_string().starts_with("stale_ref:"), "{e}");
         Ok(())
     }
@@ -295,7 +295,7 @@ async fn click_inside_shadow_root() {
     let r: anyhow::Result<()> = async {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
-        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Shadow\""), Action::Click, None).await?;
+        let res = act(&pool, "t1", &find_ref(&s.text, "button \"Shadow\""), Action::Click, None, None).await?;
         assert!(res.diff.contains("shadow-clicked"), "{}", res.diff);
         Ok(())
     }
@@ -359,8 +359,8 @@ async fn beforeunload_does_not_block_navigation() {
         // Clicking and typing give the page the user activation that
         // beforeunload prompts need.
         let draft = find_ref(&s.text, "textbox \"Draft\"");
-        act(&pool, "t1", &draft, Action::Click, None).await?;
-        act(&pool, "t1", &draft, Action::Type, Some("unsaved")).await?;
+        act(&pool, "t1", &draft, Action::Click, None, None).await?;
+        act(&pool, "t1", &draft, Action::Type, Some("unsaved"), None).await?;
         let started = std::time::Instant::now();
         let snap = tokio::time::timeout(std::time::Duration::from_secs(15), pool.navigate("t1", &format!("{base}/b"))).await??;
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "slow: {:?}", started.elapsed());
@@ -410,7 +410,7 @@ async fn tab_lock_serializes() {
         let s = pool.snapshot("t1").await?;
         let b = find_ref(&s.text, "button \"Go\"");
         let guard = pool.lock_tab("t1").await?;
-        let mut fut = Box::pin(act(&pool, "t1", &b, Action::Click, None));
+        let mut fut = Box::pin(act(&pool, "t1", &b, Action::Click, None, None));
         let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut fut).await;
         assert!(early.is_err(), "act ran while the tab was locked");
         drop(guard);
@@ -437,7 +437,7 @@ async fn act_type_tolerates_wrapper_focus() {
         pool.open(p, &format!("{base}/a")).await?;
         let s = pool.snapshot("t1").await?;
         let w = find_ref(&s.text, "combobox \"Box\"");
-        act(&pool, "t1", &w, Action::Type, Some("hello")).await?;
+        act(&pool, "t1", &w, Action::Type, Some("hello"), None).await?;
         let s = pool.snapshot("t1").await?;
         assert!(s.text.contains("value=\"hello\""), "{}", s.text);
         Ok(())
@@ -489,10 +489,10 @@ async fn act_type_does_not_blur_the_field() {
         let s = pool.snapshot("t1").await?;
         let a = find_ref(&s.text, "textbox \"A\"");
         let b = find_ref(&s.text, "textbox \"B\"");
-        act(&pool, "t1", &a, Action::Type, Some("one")).await?;
+        act(&pool, "t1", &a, Action::Type, Some("one"), None).await?;
         let s = pool.snapshot("t1").await?;
         assert!(s.text.contains("blur 0") && s.text.contains("value=\"one\""), "{}", s.text);
-        act(&pool, "t1", &b, Action::Type, Some("two")).await?;
+        act(&pool, "t1", &b, Action::Type, Some("two"), None).await?;
         let s = pool.snapshot("t1").await?;
         assert!(s.text.contains("value=\"two\""), "{}", s.text);
         Ok(())
@@ -500,4 +500,107 @@ async fn act_type_does_not_blur_the_field() {
     .await;
     pool.shutdown().await;
     r.unwrap();
+}
+
+mod approval {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use valet::actions::Confirm;
+    use valet::notify::Notifier;
+
+    struct Rig {
+        dir: tempfile::TempDir,
+    }
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-notify"),
+                dir.path().join("fake-notify"),
+            )
+            .unwrap();
+            Rig { dir }
+        }
+        fn path(&self, f: &str) -> PathBuf {
+            self.dir.path().join(f)
+        }
+        fn confirm(&self) -> Confirm {
+            let words: Vec<String> = valet::config::DEFAULT_RISKY_WORDS.iter().map(|s| s.to_string()).collect();
+            Confirm::new(Arc::new(Notifier::with_binary(self.path("fake-notify"))), &words)
+        }
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.path("log")).unwrap_or_default()
+        }
+    }
+
+    const PAGE: &str = "<html><body><h1>Before</h1><button aria-label=\"Publish app\" onclick=\"document.querySelector('h1').textContent='Published'\">Publish app</button><button onclick=\"document.querySelector('h1').textContent='Next page'\">Next</button></body></html>";
+
+    #[tokio::test]
+    async fn risky_click_needs_approval() {
+        let (base, pool, p) = setup!("act-risky", vec![("/a", PAGE.into())]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "button \"Publish app\"");
+
+            std::fs::write(rig.path("reply"), "deny").unwrap();
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: the owner didn't approve \"Publish app\""), "{e}");
+            let s = pool.snapshot("t1").await?;
+            assert!(s.text.contains("Before"), "page changed after a denial:\n{}", s.text);
+
+            std::fs::write(rig.path("reply"), "approve").unwrap();
+            let res = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await?;
+            assert!(res.diff.contains("Published"), "{}", res.diff);
+            let log = rig.log();
+            assert!(log.contains("Approve this action?") && log.contains("Publish app on 127.0.0.1"), "{log}");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_notifier_refuses_risky_click() {
+        let (base, pool, p) = setup!("act-risky-unavail", vec![("/a", PAGE.into())]);
+        let words: Vec<String> = valet::config::DEFAULT_RISKY_WORDS.iter().map(|s| s.to_string()).collect();
+        let confirm = Confirm::new(Arc::new(Notifier::disabled()), &words);
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "button \"Publish app\"");
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: "), "{e}");
+            assert!(e.to_string().contains("notifications unavailable"), "{e}");
+            assert!(pool.snapshot("t1").await?.text.contains("Before"));
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn harmless_click_not_asked() {
+        let (base, pool, p) = setup!("act-harmless", vec![("/a", PAGE.into())]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "deny").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "button \"Next\"");
+            let res = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await?;
+            assert!(res.diff.contains("Next page"), "{}", res.diff);
+            assert_eq!(rig.log(), "", "no notification for a harmless click");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
 }

@@ -595,7 +595,7 @@ async fn filled_node_stays_masked() {
         let s = pool.snapshot("t1").await?;
         let line = s.text.lines().find(|l| l.contains("textbox \"Name\"")).unwrap();
         let rf = line[line.rfind(" [").unwrap() + 2..line.len() - 1].to_owned();
-        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("visible-text")).await?;
+        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("visible-text"), None).await?;
         let node = pool.lookup_ref("t1", &rf)?;
         let s = pool.snapshot("t1").await?;
         assert!(s.text.contains("visible-text"), "{}", s.text);
@@ -608,7 +608,7 @@ async fn filled_node_stays_masked() {
         let line = s.text.lines().find(|l| l.contains("textbox \"Name\"")).unwrap();
         assert!(line.contains("value=\"\""), "{line}");
         let rf = line[line.rfind(" [").unwrap() + 2..line.len() - 1].to_owned();
-        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("again")).await?;
+        valet::actions::act(&pool, "t1", &rf, valet::actions::Action::Type, Some("again"), None).await?;
         let s = pool.snapshot("t1").await?;
         assert!(s.text.contains("again"), "{}", s.text);
         Ok(())
