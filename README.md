@@ -105,8 +105,8 @@ When a page needs a person (2FA push, CAPTCHA, a passkey, a decision), the agent
 
 You have three ways to end it:
 
-- **Done:** click Done on the notification. The window closes and the agent resumes.
-- **Close the window:** the agent resumes, and the result says `closed`. If you dismiss the notification, its Done button is gone too: close the window when you're finished.
+- **Done:** click **Valet: Done** in the bottom-right corner of the page, or Done on the notification. The window closes and the agent resumes. The page's own scripts can't press the corner button: it lives in Valet's isolated script space and only a real click counts.
+- **Close the window:** the agent resumes, and the result says `closed`.
 - **Do nothing:** after 10 minutes by default (`timeout_s` in the tool, `--timeout` in the CLI; at most 30 minutes) the result says `timeout`.
 
 The result is `done`, `closed` or `timeout`, plus the tab's current URL and title, and `notified`: false when no notification could be shown or you dismissed it. Without a notifier (no `notify-send`, no desktop notification service) the window still opens; the handoff ends when you close it or at the timeout. The tab is reopened during a handoff, so its refs are reset: the agent takes a new snapshot before acting. Whatever happens, Valet puts the browser back out of sight afterwards, also when the agent cancels the call or disconnects. If that fails, the result still carries the outcome, with a `warning`. The daemon needs your desktop session for this: one started outside it (no `WAYLAND_DISPLAY` or `DISPLAY`) answers `no_desktop`; run `valet stop`, then any `valet` command from your desktop. If two calls overlap on one profile, they share one handoff and one answer (a timeout is not shared).

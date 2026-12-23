@@ -452,3 +452,98 @@ async fn failed_hide_still_returns_the_outcome() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+/// Click near the bottom-right corner of t1 the way a person would (a
+/// trusted input event), where the Done bar sits.
+async fn click_corner(pool: &BrowserPool) -> anyhow::Result<()> {
+    let h = pool.tab_handle("t1").await?;
+    let v = h
+        .cdp
+        .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({"expression": "[innerWidth, innerHeight]", "returnByValue": true}))
+        .await?;
+    let (w, ht) = (v["result"]["value"][0].as_f64().unwrap_or(0.0), v["result"]["value"][1].as_f64().unwrap_or(0.0));
+    let (x, y) = (w - 60.0, ht - 34.0);
+    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+        let mut p = serde_json::json!({"type": kind, "x": x, "y": y});
+        if kind != "mouseMoved" {
+            p["button"] = "left".into();
+            p["clickCount"] = 1.into();
+        }
+        h.cdp.call(Some(&h.session), "Input.dispatchMouseEvent", p).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn done_bar_click_finishes_handoff() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60"); // the notification is never answered
+    let p = "ho-bar";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let n = Arc::new(rig.notifier());
+        let w = {
+            let (pool, n) = (pool.clone(), n.clone());
+            tokio::spawn(async move { wait_human(&pool, &n, "t1", "Check the bar", Duration::from_secs(40)).await })
+        };
+        let start = Instant::now();
+        while !w.is_finished() && start.elapsed() < Duration::from_secs(25) {
+            if pool.shown(p) {
+                let _ = click_corner(&pool).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), w).await???;
+        assert_eq!(res.outcome, "done", "the Done bar should end the handoff");
+        assert!(!pool.shown(p));
+        let log = rig.log();
+        assert!(log.contains("Done"), "{log}");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn page_script_cannot_press_done_bar() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60");
+    let p = "ho-bar-forge";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let n = Arc::new(rig.notifier());
+        let w = {
+            let (pool, n) = (pool.clone(), n.clone());
+            tokio::spawn(async move { wait_human(&pool, &n, "t1", "Forge test", Duration::from_secs(8)).await })
+        };
+        let start = Instant::now();
+        while !pool.shown(p) && start.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The page tries every way it can to press Done for the owner.
+        let h = pool.tab_handle("t1").await?;
+        let forge = "setInterval(() => { for (const e of document.querySelectorAll('*')) { e.click && e.click(); \
+            e.dispatchEvent(new MouseEvent('click', {bubbles: true, composed: true})); \
+            if (e.shadowRoot) for (const b of e.shadowRoot.querySelectorAll('button')) b.click(); } \
+            globalThis.__valetDone = true; }, 100); 1";
+        h.cdp.call(Some(&h.session), "Runtime.evaluate", serde_json::json!({"expression": forge})).await?;
+        let res = tokio::time::timeout(Duration::from_secs(30), w).await???;
+        assert_eq!(res.outcome, "timeout", "page script must not be able to press Done");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

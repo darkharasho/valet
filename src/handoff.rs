@@ -9,6 +9,42 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 const POLL: Duration = Duration::from_millis(500);
+
+/// Isolated world for the Done bar: page script can't reach it, and every
+/// document of a tab gets the same world (so a click is seen on any page).
+const BAR_WORLD: &str = "valet-done-bar";
+
+/// The floating "Valet: Done" bar. Runs in `BAR_WORLD`, so page script can't
+/// call into it; only a trusted (real) click counts; it comes back if the
+/// page removes it.
+const BAR_JS: &str = r#"(() => {
+  if (globalThis.__valetBar) return;
+  globalThis.__valetBar = true;
+  let host = null;
+  const make = () => {
+    const root = document.documentElement;
+    if (!root) return;
+    host = document.createElement('div');
+    host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647';
+    const sr = host.attachShadow({ mode: 'closed' });
+    const b = document.createElement('button');
+    b.textContent = globalThis.__valetDone ? 'Done ✓' : 'Valet: Done';
+    b.title = 'Tell Valet you are finished with this tab';
+    b.style.cssText = 'all:initial;font:600 14px system-ui,sans-serif;padding:10px 16px;border-radius:8px;' +
+      'background:#1f6feb;color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.35);cursor:pointer';
+    b.addEventListener('click', e => {
+      if (!e.isTrusted) return;
+      globalThis.__valetDone = true;
+      b.textContent = 'Done ✓';
+    });
+    sr.appendChild(b);
+    root.appendChild(host);
+  };
+  const ensure = () => { if (!host || !host.isConnected) make(); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ensure);
+  else ensure();
+  setInterval(ensure, 1000);
+})()"#;
 pub const REASON_MAX: usize = 120;
 const TITLE_MAX: usize = 80;
 
@@ -103,7 +139,13 @@ pub async fn wait_human(
     *last = None;
     let (url0, title0) = tab_now(pool, tab).await?;
     let short: String = title0.chars().take(TITLE_MAX).collect();
-    let body = format!("{} \u{2014} {}: {}", cap_reason(reason), host_of(&url0), short);
+    // The how-to first: the notifier caps the body, and reasons can be long.
+    let body = format!(
+        "Click Done here or on the page when finished. {} \u{2014} {}: {}",
+        cap_reason(reason),
+        host_of(&url0),
+        short
+    );
 
     let mut hide = Hide { pool: pool.clone(), profile: profile.clone(), show: None, slot: Some(last) };
     let show = {
@@ -117,6 +159,7 @@ pub async fn wait_human(
         Ok(Ok(())) => {
             // `show` fronts the first tab; the owner needs this one.
             let _ = pool.bring_to_front(tab).await;
+            install_bar(pool, &profile).await;
             Ok(wait(pool, n, &profile, &body, timeout).await)
         }
         Ok(Err(e)) => Err(e),
@@ -138,6 +181,70 @@ pub async fn wait_human(
         Err(e) => return Err(e),
     };
     Ok(WaitResult { outcome, url, title, notified, warning })
+}
+
+/// The profile's tabs' CDP handles (for the Done bar).
+async fn profile_tabs(pool: &BrowserPool, profile: &str) -> Vec<crate::pool::TabHandle> {
+    let mut out = Vec::new();
+    for t in pool.tabs().await.unwrap_or_default().into_iter().filter(|t| t.profile == profile) {
+        if let Ok(h) = pool.tab_handle(&t.tab).await {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The `BAR_WORLD` context of a tab's current main-frame document.
+async fn bar_context(h: &crate::pool::TabHandle) -> Option<i64> {
+    let tree = h.cdp.call(Some(&h.session), "Page.getFrameTree", serde_json::json!({})).await.ok()?;
+    let frame = tree["frameTree"]["frame"]["id"].as_str()?.to_owned();
+    let w = h
+        .cdp
+        .call(Some(&h.session), "Page.createIsolatedWorld", serde_json::json!({ "frameId": frame, "worldName": BAR_WORLD }))
+        .await
+        .ok()?;
+    w["executionContextId"].as_i64()
+}
+
+/// Puts the Done bar on every tab of the shown profile, now and on each
+/// page it loads. Best effort: without it the notification and closing the
+/// window still work.
+async fn install_bar(pool: &BrowserPool, profile: &str) {
+    for h in profile_tabs(pool, profile).await {
+        let _ = h
+            .cdp
+            .call(
+                Some(&h.session),
+                "Page.addScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "source": BAR_JS, "worldName": BAR_WORLD }),
+            )
+            .await;
+        if let Some(ctx) = bar_context(&h).await {
+            let _ = h
+                .cdp
+                .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({ "expression": BAR_JS, "contextId": ctx }))
+                .await;
+        }
+    }
+}
+
+/// Whether the owner clicked the Done bar on any of the profile's tabs.
+async fn bar_clicked(pool: &BrowserPool, profile: &str) -> bool {
+    for h in profile_tabs(pool, profile).await {
+        let Some(ctx) = bar_context(&h).await else { continue };
+        let v = h
+            .cdp
+            .call(
+                Some(&h.session),
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": "globalThis.__valetDone === true", "contextId": ctx, "returnByValue": true }),
+            )
+            .await;
+        if v.is_ok_and(|v| v["result"]["value"] == true) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The outcome, and whether the owner has a notification to answer.
@@ -165,6 +272,9 @@ async fn wait(pool: &BrowserPool, n: &Notifier, profile: &str, body: &str, timeo
                 pool.remember_session_cookies(profile).await;
                 if pool.visible_closed(profile).await {
                     return ("closed".into(), notified);
+                }
+                if bar_clicked(pool, profile).await {
+                    return ("done".into(), notified);
                 }
             }
             _ = &mut deadline => return ("timeout".into(), notified),
