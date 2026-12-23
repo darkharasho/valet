@@ -986,3 +986,94 @@ fn native_messaging_manifest_copied() {
     assert!(!valet::chrome::copy_native_messaging_manifest(&[missing], empty.path()).unwrap(), "no source: skipped");
     assert!(!empty.path().join("NativeMessagingHosts").exists());
 }
+
+#[tokio::test]
+async fn failed_show_keeps_tabs_on_original_display() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-fail";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        let before = tab_urls(&pool, p).await?;
+        pool.fail_next_launches(1);
+        let e = pool.show(p).await.unwrap_err();
+        assert!(e.to_string().contains("forced launch failure"), "the original error: {e}");
+        assert!(!pool.shown(p));
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"), "tab survives a failed show");
+        assert_eq!(tab_urls(&pool, p).await?, before);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn failed_show_and_rollback_recover_on_next_access() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-fail2";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        let before = tab_urls(&pool, p).await?;
+        pool.fail_next_launches(2);
+        pool.show(p).await.unwrap_err();
+        assert!(!pool.shown(p));
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"), "next access restores the tabs");
+        assert_eq!(tab_urls(&pool, p).await?, before);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn revived_tab_keeps_its_lock() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = std::sync::Arc::new(BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless));
+    let p = "pool-handoff-revive-lock";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.show(p).await?;
+        let held = pool.lock_tab("t1").await?;
+        let pid = pool.browser_pid(p).expect("pid");
+        let _cleanup = KillGroup(Some(pid));
+        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status()?;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !pool.visible_closed(p).await && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let e = pool.snapshot("t1").await.unwrap_err();
+        assert!(e.to_string().starts_with("browser_exited:"), "tombstoned: {e}");
+        tokio::time::timeout(Duration::from_secs(60), pool.hide(p)).await.expect("hide stuck")?;
+        // act takes exactly this lock first.
+        let waiter = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.lock_tab("t1").await.map(drop) })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!waiter.is_finished(), "the revived tab must keep the lock its holder still has");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), waiter).await.expect("waiter stuck")??;
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
