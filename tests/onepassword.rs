@@ -307,7 +307,7 @@ async fn slow_desktop_call_nudges_exactly_once() {
     assert!(!op.items().await.unwrap().is_empty());
     assert_eq!(nudges(&nd).await, 1);
     let log = std::fs::read_to_string(nd.path().join("log")).unwrap();
-    assert!(log.contains("Valet is waiting for you to approve 1Password (up to 60 s)."), "{log}");
+    assert!(log.contains("Valet is waiting for you to approve 1Password."), "{log}");
 }
 
 #[tokio::test]

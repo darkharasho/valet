@@ -356,7 +356,7 @@ impl Op {
                 }
                 n.tell(
                     "1Password approval needed",
-                    "Valet is waiting for you to approve 1Password (up to 60 s).",
+                    "Valet is waiting for you to approve 1Password.",
                 )
                 .await;
             }

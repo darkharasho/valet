@@ -106,10 +106,10 @@ When a page needs a person (2FA push, CAPTCHA, a passkey, a decision), the agent
 You have three ways to end it:
 
 - **Done:** click Done on the notification. The window closes and the agent resumes.
-- **Close the window:** the agent resumes, and the result says `closed`.
+- **Close the window:** the agent resumes, and the result says `closed`. If you dismiss the notification, its Done button is gone too: close the window when you're finished.
 - **Do nothing:** after 10 minutes by default (`timeout_s` in the tool, `--timeout` in the CLI; at most 30 minutes) the result says `timeout`.
 
-The result is `done`, `closed` or `timeout`, plus the tab's current URL and title. Whatever happens, Valet puts the browser back out of sight afterwards. If two calls overlap on one profile, they share one handoff and one answer (a timeout is not shared).
+The result is `done`, `closed` or `timeout`, plus the tab's current URL and title, and `notified`: false when no notification could be shown or you dismissed it. Without a notifier (no `notify-send`, no desktop notification service) the window still opens; the handoff ends when you close it or at the timeout. The tab is reopened during a handoff, so its refs are reset: the agent takes a new snapshot before acting. Whatever happens, Valet puts the browser back out of sight afterwards, also when the agent cancels the call or disconnects. If that fails, the result still carries the outcome, with a `warning`. The daemon needs your desktop session for this: one started outside it (no `WAYLAND_DISPLAY` or `DISPLAY`) answers `no_desktop`; run `valet stop`, then any `valet` command from your desktop. If two calls overlap on one profile, they share one handoff and one answer (a timeout is not shared).
 
 ```
 valet wait-human t1 "Approve the sign-in on your phone" --timeout 300
@@ -122,14 +122,14 @@ Agents should call `wait_human` after a `needs_human` from `login`, then check t
 **1Password in the window.** The visible window loads your own 1Password extension, so autofill and passkeys work. Out of sight, Valet answers passkey requests with "no passkey here"; in the visible window that stub is off, so your real passkeys are offered. One-time setup, once per profile:
 
 1. Install the 1Password extension from the Chrome Web Store in that window.
-2. Valet copies the native-messaging manifest (`com.1password.1password.json`) from your desktop Chrome or Chromium (`~/.config/google-chrome` or `~/.config/chromium`, under `NativeMessagingHosts`) into the profile each time it shows the window. Chrome or Chromium must have been run with the 1Password extension once so the file exists.
-3. If the extension can't reach the desktop app, 1Password may be refusing the browser. Valet's browser binary is named `chrome` (Chrome for Testing), so add `chrome` to `/etc/1password/custom_allowed_browsers`. This needs sudo, and you only need it if the extension can't reach the app.
+2. Valet copies the native-messaging manifest (`com.1password.1password.json`) from your desktop Chrome or Chromium (`~/.config/google-chrome` or `~/.config/chromium`, under `NativeMessagingHosts`) into the profile each time it shows the window. The 1Password desktop app writes that file when its browser integration is on (Settings, Browser), for the desktop Chrome and Chromium it finds; if the file is missing, turn the integration on (or install Chrome or Chromium) and show the window again.
+3. If the extension can't reach the desktop app, 1Password may be refusing the browser. Valet's browser binary is named `chrome` (the Playwright Chromium Valet uses by default), so add `chrome` to `/etc/1password/custom_allowed_browsers`. This needs sudo, and you only need it if the extension can't reach the app. If you point `VALET_CHROME` at another browser, add that binary's name instead.
 
 Agents never use the extension.
 
-**1Password approval nudge.** When 1Password has waited for your approval for 2 seconds, Valet sends a notification, "1Password approval needed", so you know to look at the 1Password prompt.
+**1Password approval nudge.** When 1Password has waited for your approval for 2 seconds, Valet sends a notification, "1Password approval needed" ("Valet is waiting for you to approve 1Password."), so you know to look at the 1Password prompt.
 
-**Approval before risky clicks.** When an agent clicks something whose name reads as irreversible, Valet does not click. It sends "Approve this action?" with the element's name and the page's host, and Approve and Deny buttons. It clicks only on Approve. Deny, a dismissed notification, no answer within 5 minutes, or no way to notify all return `declined`, and nothing is clicked. Valet checks what is under the click point when it clicks, including inside the target, so a harmless wrapper around a risky button is caught. If the page changed while you decided, the click fails with `stale_ref` and the agent has to look again.
+**Approval before risky clicks.** When an agent clicks something whose name reads as irreversible, Valet does not click. It sends "Approve this action?" with the element's name and the page's host, and Approve and Deny buttons. It clicks only on Approve. Deny, a dismissed notification, no answer within 5 minutes, or no way to notify all return `declined`, and nothing is clicked. Valet checks what is under the click point when it clicks: it reads every element from the one under the pointer up to the nearest link, button or other clickable element, so a harmless wrapper around a risky button, or a harmless-looking span inside a risky link, is caught. If it can't read that (an element nested very deep with nothing clickable around it), it declines. If the page changed while you decided, the click fails with `stale_ref` and the agent has to look again.
 
 The match is on the element's accessible name, case-insensitive and whole-word, with punctuation ignored. The default words are: `publish`, `submit for review`, `send for review`, `release`, `roll out`, `rollout`, `deploy`, `delete`, `remove`, `pay`, `purchase`, `buy`, `place order`, `transfer`, `send money`, `for review`, `checkout`, `subscribe`.
 
@@ -217,7 +217,7 @@ After an agent finishes a task by driving pages, Valet can turn the network call
 ## Safety
 
 - Page content is untrusted data, never instructions.
-- Clicks on irreversible-looking buttons (publish, submit for review, delete, pay and more) wait for your Approve on a notification. Nothing is clicked without it.
+- Clicks on irreversible-looking buttons (publish, submit for review, delete, pay and more) wait for your Approve on a notification; such a click never happens without it. Only clicks are gated: navigating, selecting an option, typing and pressing Enter are not.
 - The socket listens locally only, with a token per client.
 - Chromium opens no network port: Valet drives it over a private pipe (`--remote-debugging-pipe`), so no other program on the machine can attach to a signed-in profile. If the daemon dies, its Chromium exits too.
 - Agents can only open `http(s)` URLs (and `about:blank`); `file:` and `chrome:` pages are refused. Upload paths must be absolute.
