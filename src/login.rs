@@ -162,6 +162,29 @@ fn host_path(url: &str) -> String {
     }
 }
 
+/// The URL path looks like a step of a sign-in flow, so the page can't be
+/// taken as signed in, whatever its heading says.
+fn signin_path(url: &str) -> bool {
+    const STEPS: [&str; 13] = [
+        "signin", "sign-in", "login", "log-in", "logon", "challenge", "verify", "2fa", "mfa", "otp", "passkey",
+        "webauthn", "auth",
+    ];
+    let Ok(u) = Url::parse(url) else { return true };
+    let path = u.path().to_ascii_lowercase();
+    STEPS.iter().any(|w| path.contains(w))
+}
+
+/// No sign-in field (and none on its way), a heading that reads neither as
+/// an error nor as a prompt, and a URL that isn't a sign-in step: the only
+/// shape Valet calls signed in.
+fn looks_signed_in(f: &Fields, url: &str) -> bool {
+    f.fillable().is_empty()
+        && f.pending == 0
+        && !is_error_heading(&f.heading)
+        && !is_pending_heading(&f.heading)
+        && !signin_path(url)
+}
+
 fn heading_has(heading: &str, words: &[&str]) -> bool {
     let h = heading.to_lowercase().replace('\u{2019}', "'");
     words.iter().any(|w| h.contains(w))
@@ -249,11 +272,16 @@ const DETECT_JS: &str = r#"(() => {
     if (!shown(el) && el.value === '' && laidOut(el) && kind(el)) pending++;
   }
   const vis = e => !e.checkVisibility || e.checkVisibility({ checkVisibilityCSS: true });
-  let heading = '';
-  for (const sel of ['h1,[role=heading][aria-level="1"]', 'h2,[role=heading][aria-level="2"]', '[role=heading],h3']) {
-    const e = Array.from(document.querySelectorAll(sel)).find(vis);
-    if (e) { heading = e.innerText || e.textContent || ''; break; }
+  // Every visible top-level heading: a prompt is often only in an h2
+  // (Google's passkey step: h1 "Welcome", h2 "Verifying it's you...").
+  const parts = [];
+  for (const sel of ['h1,[role=heading][aria-level="1"]', 'h2,[role=heading][aria-level="2"]', 'h3,[role=heading][aria-level="3"]']) {
+    for (const e of Array.from(document.querySelectorAll(sel)).filter(vis).slice(0, 3)) {
+      const t = (e.innerText || e.textContent || '').trim();
+      if (t && !parts.includes(t)) parts.push(t);
+    }
   }
+  let heading = parts.join(' · ');
   if (!heading.trim()) heading = document.title || '';
   const anchor = found.password[0] || found.otp[0];
   const form = anchor ? anchor.form : null;
@@ -719,10 +747,7 @@ impl Login {
                 _ => return false,
             }
         }
-        f.fillable().is_empty()
-            && f.pending == 0
-            && !is_error_heading(&f.heading)
-            && !is_pending_heading(&f.heading)
+        looks_signed_in(&f, &start.url)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -806,9 +831,7 @@ impl Login {
             if !on_host {
                 // Signed in only on a positive signal: no sign-in field and
                 // a heading that reads neither as an error nor as a prompt.
-                let done = fields.is_empty()
-                    && f.pending == 0
-                    && !is_error_heading(&f.heading) && !is_pending_heading(&f.heading);
+                let done = looks_signed_in(&f, &fr.url);
                 if done {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = None;
@@ -870,7 +893,7 @@ impl Login {
                 if step == 0 {
                     // No form, but an error or a prompt (account chooser,
                     // passkey, "verify it's you"): not signed in.
-                    if is_error_heading(&f.heading) || is_pending_heading(&f.heading) {
+                    if !looks_signed_in(&f, &fr.url) {
                         human(out, reason_from(&f.heading, held, "the sign-in page needs attention"));
                     } else {
                         out.status = LoginStatus::LoggedIn;
@@ -878,12 +901,7 @@ impl Login {
                     }
                     return Ok(());
                 }
-                let error = is_error_heading(&f.heading);
-                if !filled_at.contains(&host_path(&fr.url))
-                    && !error
-                    && f.pending == 0
-                    && !is_pending_heading(&f.heading)
-                {
+                if !filled_at.contains(&host_path(&fr.url)) && looks_signed_in(&f, &fr.url) {
                     out.status = LoginStatus::LoggedIn;
                     out.reason = None;
                     return Ok(());
@@ -1110,6 +1128,19 @@ mod tests {
         assert_eq!(reason_from("", &held, "fallback"), "fallback");
         let long = "a".repeat(300);
         assert_eq!(reason_from(&long, &held, "x").chars().count(), REASON_MAX + 1);
+    }
+
+    #[test]
+    fn signin_paths() {
+        for u in ["https://accounts.google.com/v3/signin/challenge/pk?x=1", "https://x.com/login",
+                  "https://idmsa.apple.com/appleauth/auth/signin", "https://a.com/u/2fa", "https://a.com/verify-email",
+                  "https://a.com/Sign-In", "https://a.com/passkey"] {
+            assert!(signin_path(u), "{u}");
+        }
+        for u in ["https://play.google.com/console/developers", "https://myaccount.google.com/",
+                  "https://a.com/home", "https://a.com/dashboard?next=/login"] {
+            assert!(!signin_path(u), "{u}");
+        }
     }
 
     #[test]

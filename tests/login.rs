@@ -25,6 +25,8 @@ fn page(body: &str) -> String {
 fn pages() -> Vec<(&'static str, String)> {
     vec![
         ("/home", page("<h1>Welcome</h1><p>You are signed in.</p>")),
+        ("/v3/signin/challenge/pk", page("<h1>Welcome</h1><h2>Verifying it\u{2019}s you...</h2><p>Complete sign-in using your passkey</p><button>Try another way</button>")),
+        ("/pk-neutral", page("<h1>Welcome</h1><h2>Verifying it\u{2019}s you...</h2><p>Complete sign-in using your passkey</p><button>Try another way</button>")),
         (
             "/one",
             page(
@@ -421,6 +423,28 @@ async fn signed_in_page_without_matching_item_is_logged_in() {
         pool.navigate("t1", &format!("{other}/one")).await?;
         let res = rig.login().login(&pool, "t1", None).await?;
         assert!(matches!(res.status, LoginStatus::NoMatch), "{}", serde_json::to_string(&res)?);
+        assert_eq!(rig.count("item get"), 0, "{}", rig.log());
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn passkey_challenge_is_not_signed_in() {
+    // Google's passkey step: h1 "Welcome", the prompt only in an h2, no
+    // fields, on a /signin/challenge/ path. Seen on the real Google flow.
+    let (base, pool, p) = setup!("login-passkey");
+    let rig = Rig::one(&base);
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/v3/signin/challenge/pk")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
+        // Same page on a neutral path, prompt only in the h2: still not signed in.
+        pool.navigate("t1", &format!("{base}/pk-neutral")).await?;
+        let res = rig.login().login(&pool, "t1", None).await?;
+        assert!(matches!(res.status, LoginStatus::NeedsHuman), "{}", serde_json::to_string(&res)?);
         assert_eq!(rig.count("item get"), 0, "{}", rig.log());
         Ok(())
     }
