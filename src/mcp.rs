@@ -31,6 +31,9 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
         {"name":"login","description":"Sign the tab in with the matching login from the owner's 1Password. Returns logged_in, needs_human (tell the owner why) or no_match (pick one of candidates with item). Never returns secrets.",
          "inputSchema":{"type":"object","properties":{"tab":tab,"item":{"type":"string","description":"Item title, only to choose between candidates."}},"required":["tab"]}},
+        {"name":"wait_human","description":"Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. Say why in reason.",
+         "inputSchema":{"type":"object","properties":{"tab":tab,"reason":{"type":"string","description":"Why you need them, in a sentence."},
+            "timeout_s":{"type":"integer","description":"How long to wait, in seconds (default 600, max 1800)."}},"required":["tab","reason"]}},
         {"name":"tabs","description":"List open tabs with their ids, URLs and titles.",
          "inputSchema":{"type":"object","properties":{}}}
     ])
@@ -59,6 +62,7 @@ fn render(tool: &str, r: &Value) -> Value {
         }
         "act" => text_result(format::act_lines(r).join("\n"), false),
         "login" => text_result(format::login_lines(r).join("\n"), false),
+        "wait_human" => text_result(format::wait_lines(r).join("\n"), false),
         "close" => text_result("closed", false),
         _ => text_result(r.to_string(), false),
     }
@@ -92,7 +96,7 @@ impl Server {
 
     pub async fn call_tool(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or("");
-        if !["open", "snapshot", "act", "navigate", "screenshot", "close", "tabs", "login"].contains(&name) {
+        if !["open", "snapshot", "act", "navigate", "screenshot", "close", "tabs", "login", "wait_human"].contains(&name) {
             return text_result(format!("unknown_tool: {name}"), true);
         }
         let Some(token) = self.token.clone() else {

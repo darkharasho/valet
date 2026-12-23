@@ -75,6 +75,11 @@ pub fn login_lines(r: &Value) -> Vec<String> {
     lines
 }
 
+/// Output lines of a `wait_human` result: the outcome, then where the tab ended up.
+pub fn wait_lines(r: &Value) -> Vec<String> {
+    vec![s(&r["outcome"]).to_owned(), format!("{}  {}", s(&r["url"]), s(&r["title"]))]
+}
+
 /// Output lines of an `op_check` result: one line per item, then its warning.
 pub fn op_check_lines(r: &Value) -> Vec<String> {
     let mut lines = Vec::new();

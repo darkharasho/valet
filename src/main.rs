@@ -26,6 +26,9 @@ enum Cmd {
         /// How to show the browser (default: $VALET_DISPLAY, else private).
         #[arg(long, value_enum, env = "VALET_DISPLAY", default_value = "private")]
         display: Mode,
+        /// Where wait_human shows the browser (default: the desktop; tests use headless).
+        #[arg(long, value_enum, env = "VALET_HANDOFF_DISPLAY", hide = true)]
+        handoff_display: Option<HandoffMode>,
     },
     #[command(flatten)]
     Remote(cli::Remote),
@@ -66,6 +69,11 @@ enum SpikeStep {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum HandoffMode {
+    Headless,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Private,
     Headless,
@@ -76,12 +84,21 @@ async fn main() -> anyhow::Result<()> {
     let Cli { cmd, json } = Cli::parse();
     match cmd {
         Cmd::Remote(r) => std::process::exit(cli::run(r, json).await),
-        Cmd::Serve { display } => {
+        Cmd::Serve { display, handoff_display } => {
             let display = match display {
                 Mode::Private => chrome::Display::Private,
                 Mode::Headless => chrome::Display::Headless,
             };
-            daemon::serve(display, &paths::socket_path()).await
+            let handoff = handoff_display.map(|HandoffMode::Headless| chrome::Display::Headless);
+            daemon::serve_full(
+                display,
+                handoff,
+                &paths::socket_path(),
+                None,
+                Vec::new(),
+                std::sync::Arc::new(valet::notify::Notifier::from_env()),
+            )
+            .await
         }
         Cmd::Mcp => mcp::run_stdio(std::env::var("VALET_TOKEN").ok()).await,
         Cmd::Client { action } => {

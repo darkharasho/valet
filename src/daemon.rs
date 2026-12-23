@@ -6,6 +6,7 @@ use crate::audit::{Audit, AuditEntry, now_rfc3339};
 use crate::auth::{Clients, clients_path};
 use crate::chrome::Display;
 use crate::config;
+use crate::handoff;
 use crate::notify::Notifier;
 use crate::login::Login;
 use crate::onepassword::Op;
@@ -24,6 +25,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+
+/// `wait_human` timeout in seconds: default and maximum.
+const WAIT_DEFAULT_S: u64 = 600;
+const WAIT_MAX_S: u64 = 1800;
 
 /// File stamp (mtime, size, inode) of the cached `clients.json`.
 type FileStamp = (SystemTime, u64, u64);
@@ -64,6 +69,7 @@ struct Ctx {
     vault: String,
     audit: Option<Audit>,
     clients: ClientStore,
+    notifier: Arc<Notifier>,
     shutdown: Notify,
 }
 
@@ -156,6 +162,20 @@ pub async fn serve_with_notifier(
     op_env: Vec<(String, String)>,
     notifier: Arc<Notifier>,
 ) -> Result<()> {
+    serve_full(display, None, socket, op_binary, op_env, notifier).await
+}
+
+/// `serve_with_notifier` with a chosen handoff display (`None`: the owner's
+/// desktop). Tests pass `Display::Headless` so no window ever appears.
+#[doc(hidden)]
+pub async fn serve_full(
+    display: Display,
+    handoff_display: Option<Display>,
+    socket: &Path,
+    op_binary: Option<PathBuf>,
+    op_env: Vec<(String, String)>,
+    notifier: Arc<Notifier>,
+) -> Result<()> {
     let cfg_path = config::config_path();
     let cfg = config::load(&cfg_path)
         .with_context(|| format!("cannot start: {} is not valid (fix or remove it)", cfg_path.display()))?;
@@ -168,7 +188,7 @@ pub async fn serve_with_notifier(
     for (k, v) in &op_env {
         op = op.with_env(k, v);
     }
-    let op = op.with_notifier(notifier);
+    let op = op.with_notifier(notifier.clone());
     let login = Login::new(op, loopback);
     let dir = socket.parent().context("socket path has no parent directory")?;
     ensure_private_dir(dir)?;
@@ -202,12 +222,17 @@ pub async fn serve_with_notifier(
             return Err(e.context("opening the audit log"));
         }
     };
+    let mut pool = BrowserPool::new(display);
+    if let Some(d) = handoff_display {
+        pool = pool.with_handoff_display(d);
+    }
     let ctx = Arc::new(Ctx {
-        pool: BrowserPool::new(display),
+        pool,
         login,
         vault,
         audit,
         clients: ClientStore::new(clients_path()),
+        notifier,
         shutdown: Notify::new(),
     });
 
@@ -301,6 +326,12 @@ struct LoginP {
     item: Option<String>,
 }
 #[derive(Deserialize)]
+struct WaitP {
+    tab: String,
+    reason: String,
+    timeout_s: Option<u64>,
+}
+#[derive(Deserialize)]
 struct ResetP {
     title: String,
 }
@@ -331,6 +362,7 @@ fn base_entry(client: &str, method: &str) -> AuditEntry {
         item: None,
         steps: None,
         status: None,
+        reason: None,
         ok: true,
         error: None,
     }
@@ -447,6 +479,17 @@ async fn dispatch(ctx: &Ctx, method: &str, p: Value, entry: &mut AuditEntry) -> 
             let p: ResetP = params(p)?;
             entry.item = Some(p.title.clone());
             Ok(json!({ "reset": ctx.login.reset(&p.title) }))
+        }
+        "wait_human" => {
+            let p: WaitP = params(p)?;
+            entry.tab = Some(p.tab.clone());
+            entry.profile = pool.tab_profile(&p.tab);
+            entry.reason = Some(handoff::cap_reason(&p.reason));
+            let secs = p.timeout_s.unwrap_or(WAIT_DEFAULT_S).clamp(1, WAIT_MAX_S);
+            let r = handoff::wait_human(pool, &ctx.notifier, &p.tab, &p.reason, Duration::from_secs(secs)).await?;
+            entry.url = Some(r.url.clone());
+            entry.status = Some(r.outcome.clone());
+            Ok(serde_json::to_value(r)?)
         }
         "tabs" => Ok(serde_json::to_value(pool.tabs().await?)?),
         "shutdown" => Ok(json!({})),

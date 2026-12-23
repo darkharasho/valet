@@ -1,0 +1,197 @@
+mod common;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use valet::chrome::Display;
+use valet::handoff::wait_human;
+use valet::notify::Notifier;
+use valet::pool::BrowserPool;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    bin: PathBuf,
+}
+
+impl Rig {
+    fn new(reply: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-notify");
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-notify"), &bin).unwrap();
+        std::fs::write(dir.path().join("reply"), reply).unwrap();
+        Rig { dir, bin }
+    }
+    fn notifier(&self) -> Notifier {
+        Notifier::with_binary(self.bin.clone())
+    }
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+}
+
+struct KillGroup(Option<u32>);
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{p}")]).status();
+        }
+    }
+}
+
+fn pool() -> BrowserPool {
+    BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless)
+}
+
+const PAGE: &str = "<html><head><title>Page A</title></head><body><h1>Page A</h1></body></html>";
+
+#[tokio::test]
+async fn done_action_returns_done_and_hides() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("done");
+    let p = "ho-done";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let res = wait_human(&pool, &rig.notifier(), "t1", "Approve the passkey", Duration::from_secs(20)).await?;
+        assert_eq!(res.outcome, "done");
+        assert_eq!(res.url, format!("{base}/a"));
+        assert_eq!(res.title, "Page A");
+        assert!(!pool.shown(p), "hidden again");
+        let log = rig.log();
+        assert!(log.contains("Valet needs you"), "{log}");
+        assert!(log.contains("Approve the passkey"), "{log}");
+        assert!(log.contains("127.0.0.1: Page A"), "{log}");
+        assert!(log.contains("-A done=Done"), "{log}");
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn closing_window_counts_as_done() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = Arc::new(pool());
+    let rig = Rig::new("sleep:60");
+    let p = "ho-closed";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, "about:blank").await?;
+        let n = rig.notifier();
+        let (pl, nn) = (pool.clone(), n.clone());
+        let task = tokio::spawn(async move { wait_human(&pl, &nn, "t1", "2FA", Duration::from_secs(60)).await });
+        let end = Instant::now() + Duration::from_secs(15);
+        while !pool.shown(p) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pool.shown(p), "never shown");
+        let pid = pool.browser_pid(p).expect("pid");
+        let _cleanup = KillGroup(Some(pid));
+        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status()?;
+        let res = tokio::time::timeout(Duration::from_secs(30), task).await???;
+        assert_eq!(res.outcome, "closed");
+        assert!(!pool.shown(p));
+        let ids: Vec<String> = pool.tabs().await?.into_iter().map(|t| t.tab).collect();
+        assert_eq!(ids, ["t1", "t2"], "tab ids intact");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn times_out_and_hides() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60");
+    let p = "ho-timeout";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let t = Instant::now();
+        let res = wait_human(&pool, &rig.notifier(), "t1", "decide", Duration::from_secs(2)).await?;
+        assert_eq!(res.outcome, "timeout");
+        assert!(t.elapsed() >= Duration::from_secs(2));
+        assert!(!pool.shown(p));
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn no_notifier_still_waits_for_the_window() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let p = "ho-nonotify";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let t = Instant::now();
+        let res = wait_human(&pool, &Notifier::disabled(), "t1", "x", Duration::from_secs(2)).await?;
+        assert_eq!(res.outcome, "timeout");
+        assert!(t.elapsed() >= Duration::from_secs(2), "waited, not returned at once");
+        assert!(!pool.shown(p));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_tab_is_an_error() {
+    common::test_home();
+    let pool = pool();
+    let e = wait_human(&pool, &Notifier::disabled(), "t9", "x", Duration::from_secs(1)).await.unwrap_err();
+    assert!(e.to_string().starts_with("unknown_tab:"), "{e}");
+}
+
+#[tokio::test]
+async fn concurrent_waits_serialize() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = Arc::new(pool());
+    let rig = Rig::new("done");
+    let p = "ho-serial";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/a")).await?;
+        let n = rig.notifier();
+        let go = |tab: &'static str| {
+            let (pl, nn) = (pool.clone(), n.clone());
+            tokio::spawn(async move { wait_human(&pl, &nn, tab, "go", Duration::from_secs(30)).await })
+        };
+        let (a, b) = (go("t1"), go("t2"));
+        let (a, b) = (a.await??, b.await??);
+        assert_eq!((a.outcome.as_str(), b.outcome.as_str()), ("done", "done"));
+        let asked = rig.log().lines().count();
+        assert_eq!(asked, 1, "the second waiter reuses the first's answer: {}", rig.log());
+        assert!(!pool.shown(p));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

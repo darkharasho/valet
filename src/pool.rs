@@ -255,7 +255,13 @@ pub struct BrowserPool {
     recovery: Mutex<HashMap<String, Vec<Saved>>>,
     /// Test hook: this many coming launches fail.
     fail_launches: AtomicUsize,
+    /// One handoff lock per profile (`wait_human`), holding the outcome and
+    /// time of the last finished handoff.
+    handoff_locks: Mutex<HashMap<String, HandoffSlot>>,
 }
+
+/// A profile's handoff lock; the value is the last (outcome, finished at).
+pub type HandoffSlot = Arc<tokio::sync::Mutex<Option<(String, std::time::Instant)>>>;
 
 fn origin_of(url: &str) -> String {
     match url.split_once("://") {
@@ -366,7 +372,13 @@ impl BrowserPool {
             swapping: Mutex::new(HashSet::new()),
             recovery: Mutex::new(HashMap::new()),
             fail_launches: AtomicUsize::new(0),
+            handoff_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The profile's handoff lock (separate from the profile and tab locks).
+    pub fn handoff_slot(&self, profile: &str) -> HandoffSlot {
+        self.handoff_locks.lock().unwrap().entry(profile.to_string()).or_default().clone()
     }
 
     /// Where `show` puts a profile's browser (default: the owner's

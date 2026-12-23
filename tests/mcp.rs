@@ -12,6 +12,10 @@ struct Mcp {
 
 impl Mcp {
     fn start(token: Option<&str>) -> Mcp {
+        Mcp::start_env(token, &[])
+    }
+
+    fn start_env(token: Option<&str>, env: &[(&str, &str)]) -> Mcp {
         let mut c = Command::new(env!("CARGO_BIN_EXE_valet"));
         c.arg("mcp")
             .env("VALET_HOME", common::test_home())
@@ -20,6 +24,9 @@ impl Mcp {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        for (k, v) in env {
+            c.env(k, v);
+        }
         if let Some(t) = token {
             c.env("VALET_TOKEN", t);
         }
@@ -113,8 +120,14 @@ fn initialize_and_list() {
     let tools = r["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort();
-    assert_eq!(names, ["act", "close", "login", "navigate", "open", "screenshot", "snapshot", "tabs"]);
-    assert_eq!(names.len(), 8, "op_check and op_reset are CLI only");
+    assert_eq!(names, ["act", "close", "login", "navigate", "open", "screenshot", "snapshot", "tabs", "wait_human"]);
+    assert_eq!(names.len(), 9, "op_check and op_reset are CLI only");
+    let wh = tools.iter().find(|t| t["name"] == "wait_human").unwrap();
+    assert_eq!(
+        wh["description"],
+        "Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. Say why in reason."
+    );
+    assert_eq!(wh["inputSchema"]["required"], json!(["tab", "reason"]));
     let login = tools.iter().find(|t| t["name"] == "login").unwrap();
     assert_eq!(login["inputSchema"]["required"], json!(["tab"]));
     assert!(login["inputSchema"]["properties"]["item"].is_object());
@@ -207,4 +220,37 @@ async fn tool_error_is_result() {
     assert!(r["error"].is_null(), "{r}");
     assert_eq!(r["result"]["isError"], true);
     assert!(text(&r).starts_with("unknown_tab:"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_human_over_mcp() {
+    let _serial = DAEMON.lock().await;
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let base = common::serve_html(vec![("/", "<html><head><title>Handoff</title></head><body><h1>Hi</h1></body></html>".to_owned())]).await;
+    let notify = tempfile::tempdir().unwrap();
+    let bin = notify.path().join("fake-notify");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-notify"), &bin).unwrap();
+    std::fs::write(notify.path().join("reply"), "done").unwrap();
+    let token = new_token();
+    let _guard = StopGuard(token.clone());
+    let mut m = Mcp::start_env(
+        Some(&token),
+        &[("VALET_NOTIFY", bin.to_str().unwrap()), ("VALET_HANDOFF_DISPLAY", "headless")],
+    );
+    let r = m.call("wait_human", json!({"tab":"t9","reason":"x"}));
+    assert_eq!(r["result"]["isError"], true);
+    assert!(text(&r).starts_with("unknown_tab:"), "{r}");
+    let r = m.call("open", json!({"profile":"mcp-handoff","url":format!("{base}/")}));
+    assert!(text(&r).contains("t1"), "{r}");
+    let r = m.call("wait_human", json!({"tab":"t1","reason":"Solve the CAPTCHA","timeout_s":30}));
+    assert!(r["result"]["isError"].is_null(), "{r}");
+    let t = text(&r);
+    assert!(t.starts_with("done\n"), "{t}");
+    assert!(t.contains("Handoff"), "{t}");
+    let log = std::fs::read_to_string(notify.path().join("log")).unwrap();
+    assert!(log.contains("Solve the CAPTCHA"), "{log}");
+    let r = m.call("snapshot", json!({"tab":"t1"}));
+    assert!(text(&r).contains("heading"), "{r}");
 }

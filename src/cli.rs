@@ -34,6 +34,14 @@ pub enum Remote {
         #[arg(long)]
         item: Option<String>,
     },
+    /// Ask the owner to do something in a tab, and wait until they are done.
+    WaitHuman {
+        tab: String,
+        reason: String,
+        /// Seconds to wait (default 600, max 1800).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     /// 1Password checks (no secrets are printed).
     Op {
         #[command(subcommand)]
@@ -96,6 +104,13 @@ async fn go(cmd: Remote, json_out: bool, token: String) -> Result<()> {
             }
             ("login", p)
         }
+        Remote::WaitHuman { tab, reason, timeout } => {
+            let mut p = json!({"tab": tab, "reason": reason});
+            if let Some(t) = timeout {
+                p["timeout_s"] = json!(t);
+            }
+            ("wait_human", p)
+        }
         Remote::Op { cmd: OpCmd::Check } => ("op_check", json!({})),
         Remote::Op { cmd: OpCmd::Reset { title } } => ("op_reset", json!({"title": title})),
         Remote::Close { tab } => ("close", json!({"tab": tab})),
@@ -138,6 +153,7 @@ fn print_plain(cmd: &Remote, r: &Value) {
         }
         Remote::Act { .. } => format::act_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Login { .. } => format::login_lines(r).iter().for_each(|l| println!("{l}")),
+        Remote::WaitHuman { .. } => format::wait_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Op { cmd: OpCmd::Check } => format::op_check_lines(r).iter().for_each(|l| println!("{l}")),
         Remote::Op { cmd: OpCmd::Reset { title } } => {
             let done = r["reset"].as_bool() == Some(true);

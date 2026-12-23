@@ -710,3 +710,46 @@ async fn killed_daemon_leaves_no_chromium() {
     }
     assert!(left.is_empty(), "Chromium outlived the killed daemon: {left:?}");
 }
+
+#[tokio::test]
+async fn wait_human_is_audited_with_reason_and_outcome() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    home();
+    let token = new_client("wait-audit-client");
+    let base = common::serve_html(vec![("/", "<html><head><title>W</title></head><body><h1>W</h1></body></html>".into())]).await;
+    let notify = tempfile::tempdir().unwrap();
+    let bin = notify.path().join("fake-notify");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-notify"), &bin).unwrap();
+    std::fs::write(notify.path().join("reply"), "done").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run").join("valet.sock");
+    let s = sock.clone();
+    let n = std::sync::Arc::new(valet::notify::Notifier::with_binary(bin));
+    let task = tokio::spawn(async move {
+        valet::daemon::serve_full(Display::Headless, Some(Display::Headless), &s, None, vec![], n).await
+    });
+    wait_for_socket(&sock).await;
+    let d = Daemon { sock, task, _dir: dir };
+    let long = "r".repeat(300);
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        c.call("open", json!({"profile": "daemon-wait", "url": format!("{base}/")})).await?;
+        let res = c.call("wait_human", json!({"tab": "t1", "reason": long, "timeout_s": 30})).await?;
+        assert_eq!(res["outcome"], "done", "{res}");
+        assert_eq!(res["title"], "W");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+    let line: Value = audit_text()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["method"] == "wait_human" && v["profile"] == "daemon-wait")
+        .expect("wait_human audit line");
+    assert_eq!(line["status"], "done");
+    assert_eq!(line["reason"].as_str().unwrap().len(), 120);
+    assert_eq!(line["ok"], true);
+}

@@ -33,9 +33,12 @@ pub struct AuditEntry {
     /// `login`: field kinds typed (`username`, `password`, `otp`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<Vec<String>>,
-    /// `login`: the result status.
+    /// `login`: the result status. `wait_human`: the outcome.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// `wait_human`: why the owner was asked (at most 120 characters).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub ok: bool,
     pub error: Option<String>,
 }
@@ -57,6 +60,7 @@ impl AuditEntry {
             item: None,
             steps: None,
             status: None,
+            reason: None,
             ok: true,
             error: None,
         }

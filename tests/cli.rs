@@ -54,6 +54,9 @@ async fn cli_end_to_end() {
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
     assert!(err(&o).contains("set VALET_TOKEN (valet client add <name>)"), "{}", err(&o));
 
+    let o = valet(None, &["wait-human", "t1", "why"]);
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+
     let o = valet(None, &["client", "add", "t"]);
     assert!(o.status.success(), "{}", err(&o));
     let token = out(&o).trim().to_owned();
@@ -97,6 +100,10 @@ async fn cli_end_to_end() {
     assert!(err(&o).starts_with("unknown_tab:"), "{}", err(&o));
 
     let o = valet(t, &["login", "t9"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(err(&o).starts_with("unknown_tab:"), "{}", err(&o));
+
+    let o = valet(t, &["wait-human", "t9", "Solve the CAPTCHA", "--timeout", "5"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(err(&o).starts_with("unknown_tab:"), "{}", err(&o));
 
