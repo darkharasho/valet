@@ -753,3 +753,169 @@ async fn wait_human_is_audited_with_reason_and_outcome() {
     assert_eq!(line["reason"].as_str().unwrap().len(), 120);
     assert_eq!(line["ok"], true);
 }
+
+/// A daemon with a fake notifier (files in the returned dir) and a headless
+/// handoff display.
+async fn start_with_notifier(reply: &str) -> (Daemon, tempfile::TempDir) {
+    home();
+    let notify = tempfile::tempdir().unwrap();
+    let bin = notify.path().join("fake-notify");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-notify"), &bin).unwrap();
+    std::fs::write(notify.path().join("reply"), reply).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("run").join("valet.sock");
+    let s = sock.clone();
+    let n = std::sync::Arc::new(valet::notify::Notifier::with_binary(bin));
+    let task = tokio::spawn(async move {
+        valet::daemon::serve_full(Display::Headless, Some(Display::Headless), &s, None, vec![], n).await
+    });
+    wait_for_socket(&sock).await;
+    (Daemon { sock, task, _dir: dir }, notify)
+}
+
+/// Wait (bounded) until `f` holds.
+async fn eventually(secs: u64, mut f: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    f()
+}
+
+fn proc_alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+/// Chromium processes of a profile.
+fn profile_pids(profile: &str) -> Vec<u32> {
+    let dir = valet::paths::profile_dir(profile).unwrap();
+    pids_mentioning(&format!("--user-data-dir={}", dir.display()))
+}
+
+/// Send one request on a raw connection and leave it open.
+async fn send_raw(sock: &Path, token: &str, method: &str, params: Value) -> UnixStream {
+    let mut s = UnixStream::connect(sock).await.unwrap();
+    let line = json!({"id": 1, "token": token, "method": method, "params": params}).to_string();
+    s.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    s
+}
+
+const WAIT_PAGE: &str = "<html><head><title>W</title></head><body><h1>W</h1></body></html>";
+
+#[tokio::test]
+async fn client_hanging_up_ends_wait_human() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("hangup-wait-client");
+    let base = common::serve_html(vec![("/", WAIT_PAGE.into())]).await;
+    let (d, notify) = start_with_notifier("sleep:120").await;
+    let p = "daemon-hangup";
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        c.call("open", json!({"profile": p, "url": format!("{base}/")})).await?;
+        let conn = send_raw(&d.sock, &token, "wait_human", json!({"tab": "t1", "reason": "2FA", "timeout_s": 300})).await;
+        let log = notify.path().join("log");
+        assert!(eventually(30, || log.exists()).await, "never asked");
+        let shown = profile_pids(p);
+        assert!(!shown.is_empty());
+        // The agent gives up: the window must go away now, not in 5 minutes.
+        drop(conn);
+        assert!(eventually(20, || shown.iter().all(|p| !proc_alive(*p))).await, "shown browser still up");
+        assert!(eventually(20, || !profile_pids(p).is_empty()).await, "browser not back out of sight");
+        // Another client's handoff on the profile isn't blocked.
+        std::fs::write(notify.path().join("reply"), "done")?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(40),
+            c.call("wait_human", json!({"tab": "t1", "reason": "again", "timeout_s": 30})),
+        )
+        .await??;
+        assert_eq!(res["outcome"], "done", "{res}");
+        assert_eq!(res["notified"], true, "{res}");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn client_hanging_up_withdraws_the_approval_request() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("hangup-act-client");
+    let page = "<html><body><h1>Before</h1><button onclick=\"document.querySelector('h1').textContent='Fired'\">Publish</button></body></html>";
+    let base = common::serve_html(vec![("/", page.into())]).await;
+    let (d, notify) = start_with_notifier("sleep:120").await;
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        c.call("open", json!({"profile": "daemon-hangup-act", "url": format!("{base}/")})).await?;
+        let snap = c.call("snapshot", json!({"tab": "t1"})).await?;
+        let b = find_ref(snap["text"].as_str().unwrap(), "button \"Publish\"");
+        let conn = send_raw(&d.sock, &token, "act", json!({"tab": "t1", "ref": b, "action": "click"})).await;
+        let pid_file = notify.path().join("pid");
+        assert!(eventually(30, || pid_file.exists()).await, "never asked");
+        let pid: u32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+        drop(conn);
+        assert!(eventually(10, || !proc_alive(pid)).await, "approval request still showing");
+        let snap = c.call("snapshot", json!({"tab": "t1"})).await?;
+        assert!(snap["text"].as_str().unwrap().contains("Before"), "clicked anyway");
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_cancel_ends_wait_human() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    let token = new_client("mcp-cancel-client");
+    let base = common::serve_html(vec![("/", WAIT_PAGE.into())]).await;
+    let (d, notify) = start_with_notifier("sleep:120").await;
+    let p = "daemon-mcp-cancel";
+    let r: anyhow::Result<()> = async {
+        let mut c = Client::connect(&d.sock, token.clone()).await?;
+        c.call("open", json!({"profile": p, "url": format!("{base}/")})).await?;
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(theirs);
+        let server = valet::mcp::Server::with_socket(Some(token.clone()), d.sock.clone());
+        let mcp = tokio::spawn(valet::mcp::serve_io(server, sr, sw));
+        let (or, mut ow) = tokio::io::split(ours);
+        let mut lines = BufReader::new(or).lines();
+        let call = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":"wait_human","arguments":{"tab":"t1","reason":"2FA","timeout_s":300}}});
+        ow.write_all(format!("{call}\n").as_bytes()).await?;
+        let log = notify.path().join("log");
+        assert!(eventually(30, || log.exists()).await, "never asked");
+        let shown = profile_pids(p);
+        let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":"user"}});
+        ow.write_all(format!("{cancel}\n").as_bytes()).await?;
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await??.expect("a reply");
+        let v: Value = serde_json::from_str(&line)?;
+        assert_eq!(v["id"], 7, "{v}");
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        assert!(v["result"]["content"][0]["text"].as_str().unwrap().starts_with("cancelled:"), "{v}");
+        assert!(eventually(20, || shown.iter().all(|p| !proc_alive(*p))).await, "shown browser still up");
+        // The server keeps working (it reconnects).
+        let tabs = json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"tabs","arguments":{}}});
+        ow.write_all(format!("{tabs}\n").as_bytes()).await?;
+        let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await??.expect("a reply");
+        let v: Value = serde_json::from_str(&line)?;
+        assert_eq!(v["id"], 8, "{v}");
+        assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("t1"), "{v}");
+        // Input closed: the server ends.
+        drop((ow, lines));
+        tokio::time::timeout(Duration::from_secs(10), mcp).await???;
+        Ok(())
+    }
+    .await;
+    d.stop(&token).await;
+    r.unwrap();
+}

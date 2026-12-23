@@ -37,8 +37,8 @@ impl Drop for KillGroup {
     }
 }
 
-fn pool() -> BrowserPool {
-    BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless)
+fn pool() -> Arc<BrowserPool> {
+    Arc::new(BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless))
 }
 
 const PAGE: &str = "<html><head><title>Page A</title></head><body><h1>Page A</h1></body></html>";
@@ -57,6 +57,8 @@ async fn done_action_returns_done_and_hides() {
         pool.open(p, &format!("{base}/a")).await?;
         let res = wait_human(&pool, &rig.notifier(), "t1", "Approve the passkey", Duration::from_secs(20)).await?;
         assert_eq!(res.outcome, "done");
+        assert!(res.notified);
+        assert!(res.warning.is_none());
         assert_eq!(res.url, format!("{base}/a"));
         assert_eq!(res.title, "Page A");
         assert!(!pool.shown(p), "hidden again");
@@ -80,7 +82,7 @@ async fn closing_window_counts_as_done() {
     }
     common::test_home();
     let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
-    let pool = Arc::new(pool());
+    let pool = pool();
     let rig = Rig::new("sleep:60");
     let p = "ho-closed";
     let r: anyhow::Result<()> = async {
@@ -148,6 +150,7 @@ async fn no_notifier_still_waits_for_the_window() {
         let t = Instant::now();
         let res = wait_human(&pool, &Notifier::disabled(), "t1", "x", Duration::from_secs(2)).await?;
         assert_eq!(res.outcome, "timeout");
+        assert!(!res.notified, "no notification could be shown");
         assert!(t.elapsed() >= Duration::from_secs(2), "waited, not returned at once");
         assert!(!pool.shown(p));
         Ok(())
@@ -172,7 +175,7 @@ async fn concurrent_waits_serialize() {
     }
     common::test_home();
     let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
-    let pool = Arc::new(pool());
+    let pool = pool();
     let rig = Rig::new("done");
     let p = "ho-serial";
     let r: anyhow::Result<()> = async {
@@ -230,7 +233,7 @@ async fn waited_tab_is_brought_to_front() {
     }
     common::test_home();
     let base = common::serve_html(vec![("/a", PAGE.to_owned()), ("/b", PAGE.replace("Page A", "Page B"))]).await;
-    let pool = Arc::new(pool());
+    let pool = pool();
     let rig = Rig::new("sleep:60");
     let p = "ho-front";
     let r: anyhow::Result<()> = async {
@@ -275,7 +278,7 @@ async fn session_cookie_survives_closing_the_window() {
     }
     common::test_home();
     let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
-    let pool = Arc::new(pool());
+    let pool = pool();
     // As on the desktop: a relaunched Chrome starts without session cookies.
     pool.drop_session_cookies_at_launch(true);
     let rig = Rig::new("sleep:60");
@@ -298,6 +301,151 @@ async fn session_cookie_survives_closing_the_window() {
         let res = tokio::time::timeout(Duration::from_secs(30), task).await???;
         assert_eq!(res.outcome, "closed");
         assert_eq!(eval(&pool, "t1", "document.cookie").await?, "auth=ok", "signed in after the window closed");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+async fn wait_shown(pool: &BrowserPool, p: &str) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !pool.shown(p) && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pool.shown(p), "never shown");
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+#[tokio::test]
+async fn dismissed_notification_is_reported() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("");
+    // No reply file: the fake exits without a choice (dismissed).
+    std::fs::remove_file(rig.dir.path().join("reply")).unwrap();
+    let p = "ho-dismissed";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let res = wait_human(&pool, &rig.notifier(), "t1", "x", Duration::from_secs(2)).await?;
+        assert_eq!(res.outcome, "timeout");
+        assert!(!res.notified, "dismissed: no Done button left");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn dropped_wait_hides_and_stops_asking() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60");
+    let p = "ho-dropped";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let (pl, n) = (pool.clone(), rig.notifier());
+        let task = tokio::spawn(async move { wait_human(&pl, &n, "t1", "2FA", Duration::from_secs(60)).await });
+        wait_shown(&pool, p).await;
+        let pid_file = rig.dir.path().join("pid");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let notify_pid: u32 = std::fs::read_to_string(&pid_file)?.trim().parse()?;
+        // The caller gives up (an agent cancelled the call).
+        task.abort();
+        let end = Instant::now() + Duration::from_secs(20);
+        while pool.shown(p) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pool.shown(p), "hidden again after the caller gave up");
+        assert!(!alive(notify_pid), "the notification went away too");
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        // The next handoff isn't blocked by the abandoned one.
+        std::fs::write(rig.dir.path().join("reply"), "done")?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            wait_human(&pool, &rig.notifier(), "t1", "again", Duration::from_secs(20)),
+        )
+        .await??;
+        assert_eq!(res.outcome, "done");
+        assert!(!pool.shown(p));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn wait_dropped_while_showing_still_hides() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60");
+    let p = "ho-dropped-early";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let (pl, n) = (pool.clone(), rig.notifier());
+        let task = tokio::spawn(async move { wait_human(&pl, &n, "t1", "2FA", Duration::from_secs(60)).await });
+        // Mid-relaunch, before the window is up.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        task.abort();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let end = Instant::now() + Duration::from_secs(30);
+        while pool.shown(p) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pool.shown(p), "not left shown");
+        let ids: Vec<String> = pool.tabs().await?.into_iter().map(|t| t.tab).collect();
+        assert_eq!(ids, ["t1"]);
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn failed_hide_still_returns_the_outcome() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned())]).await;
+    let pool = pool();
+    let rig = Rig::new("sleep:60");
+    let p = "ho-hide-fails";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let (pl, n) = (pool.clone(), rig.notifier());
+        let task = tokio::spawn(async move { wait_human(&pl, &n, "t1", "x", Duration::from_secs(3)).await });
+        wait_shown(&pool, p).await;
+        // The hide's launch and its fallback both fail.
+        pool.fail_next_launches(2);
+        let res = tokio::time::timeout(Duration::from_secs(30), task).await???;
+        assert_eq!(res.outcome, "timeout");
+        let w = res.warning.expect("warning");
+        assert!(w.contains("couldn't be put back out of sight"), "{w}");
+        // The tab comes back on the next access.
+        assert!(pool.snapshot("t1").await?.text.contains("Page A"));
         Ok(())
     }
     .await;

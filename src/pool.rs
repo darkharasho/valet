@@ -279,8 +279,9 @@ pub struct BrowserPool {
 }
 
 /// A profile's handoff lock; the value is the outcome of the handoff that
-/// just finished (cleared when the next one starts).
-pub type HandoffSlot = Arc<tokio::sync::Mutex<Option<String>>>;
+/// just finished and whether the owner was notified (cleared when the next
+/// one starts).
+pub type HandoffSlot = Arc<tokio::sync::Mutex<Option<(String, bool)>>>;
 
 fn origin_of(url: &str) -> String {
     match url.split_once("://") {

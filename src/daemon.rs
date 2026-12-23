@@ -64,7 +64,7 @@ impl ClientStore {
 }
 
 struct Ctx {
-    pool: BrowserPool,
+    pool: Arc<BrowserPool>,
     login: Login,
     vault: String,
     audit: Option<Audit>,
@@ -229,7 +229,7 @@ pub async fn serve_full(
         pool = pool.with_handoff_display(d);
     }
     let ctx = Arc::new(Ctx {
-        pool,
+        pool: Arc::new(pool),
         login,
         vault,
         audit,
@@ -272,6 +272,22 @@ async fn read_line<R: AsyncBufReadExt + Unpin>(r: &mut R) -> std::io::Result<Opt
     Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())))
 }
 
+/// Run `work`, or drop it (None) as soon as the client hangs up. Bytes the
+/// client sends meanwhile (a next request) stay buffered for later.
+async fn unless_hung_up<R: AsyncBufReadExt + Unpin, T>(r: &mut R, work: impl Future<Output = T>) -> Option<T> {
+    tokio::pin!(work);
+    let mut watching = true;
+    loop {
+        tokio::select! {
+            v = &mut work => return Some(v),
+            eof = async { r.fill_buf().await.map(|b| b.is_empty()) }, if watching => match eof {
+                Ok(false) => watching = false,
+                _ => return None,
+            },
+        }
+    }
+}
+
 async fn connection(ctx: Arc<Ctx>, s: UnixStream) {
     let (r, mut w) = s.into_split();
     let mut r = BufReader::new(r);
@@ -285,7 +301,10 @@ async fn connection(ctx: Arc<Ctx>, s: UnixStream) {
                 match serde_json::from_str::<Request>(line) {
                     Ok(req) => {
                         let is_shutdown = req.method == "shutdown";
-                        let resp = handle(&ctx, req).await;
+                        // A client that hangs up has given up on the answer:
+                        // stop working for it (a `wait_human` then puts the
+                        // window away at once instead of at its timeout).
+                        let Some(resp) = unless_hung_up(&mut r, handle(&ctx, req)).await else { return };
                         let stop = is_shutdown && resp.error.is_none();
                         (resp, stop, stop)
                     }
