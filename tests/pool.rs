@@ -1077,3 +1077,87 @@ async fn revived_tab_keeps_its_lock() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn recovery_revives_into_a_browser_open_launched() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-recover-open";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        // show and its rollback fail, and so do the next recovery attempts.
+        pool.fail_next_launches(4);
+        pool.show(p).await.unwrap_err();
+        let mut t3 = pool.open(p, "about:blank").await;
+        for _ in 0..2 {
+            if t3.is_ok() {
+                break;
+            }
+            t3 = pool.open(p, "about:blank").await;
+        }
+        let t3 = t3?;
+        assert_eq!(t3.tab, "t3");
+        let s1 = tokio::time::timeout(Duration::from_secs(30), pool.snapshot("t1")).await.expect("t1 stuck")?;
+        assert!(s1.text.contains("Page A"), "{}", s1.text);
+        assert!(pool.snapshot("t2").await?.text.contains("Page B"));
+        let ids: Vec<String> = tab_urls(&pool, p).await?.into_iter().map(|(t, _)| t).collect();
+        assert_eq!(ids, ["t1", "t2", "t3"]);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_recovery_by_lock_holders_does_not_hang() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A")), ("/b", page("Page B"))]).await;
+    let pool = std::sync::Arc::new(BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless));
+    let p = "pool-handoff-recover-race";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        pool.show(p).await?;
+        // Two operations are under way when the shown window closes.
+        let g1 = pool.lock_tab("t1").await?;
+        let g2 = pool.lock_tab("t2").await?;
+        let pid = pool.browser_pid(p).expect("pid");
+        let _cleanup = KillGroup(Some(pid));
+        std::process::Command::new("kill").args(["-9", &pid.to_string()]).status()?;
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !pool.visible_closed(p).await && std::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        pool.snapshot("t1").await.unwrap_err();
+        // hide can't relaunch anywhere: the tabs wait for recovery.
+        pool.fail_next_launches(2);
+        pool.hide(p).await.unwrap_err();
+        let task = |tab: &'static str, g: tokio::sync::OwnedMutexGuard<()>| {
+            let pool = pool.clone();
+            tokio::spawn(async move {
+                let r = pool.tab_handle(tab).await.map(drop);
+                drop(g);
+                r
+            })
+        };
+        let (a, b) = (task("t1", g1), task("t2", g2));
+        let a = tokio::time::timeout(Duration::from_secs(30), a).await.expect("t1 holder hung")?;
+        let b = tokio::time::timeout(Duration::from_secs(30), b).await.expect("t2 holder hung")?;
+        a?;
+        b?;
+        assert!(pool.snapshot("t2").await?.text.contains("Page B"));
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

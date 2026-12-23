@@ -394,9 +394,47 @@ impl BrowserPool {
         let Some(profile) = self.tab_profile(tab) else { return };
         self.wait_swap(&profile).await;
         let dead = self.state.inner.lock().unwrap().dead.contains_key(tab);
-        if dead && self.recovery.lock().unwrap().contains_key(&profile) {
-            let _ = self.relaunch(&profile, self.display, false).await;
+        if dead {
+            let _ = self.recover(&profile).await;
         }
+    }
+
+    /// Bring back the tabs a failed `show`/`hide` left for recovery: into
+    /// the profile's live browser if it has one, else into a new one on the
+    /// pool's display. The record is cleared once they are back.
+    ///
+    /// Takes ONLY the profile lock, never a tab lock: the tabs it revives
+    /// are dead, so nothing runs on them, and a caller may be holding one of
+    /// their (kept) locks while it calls this. Under the profile lock it
+    /// re-reads the record, so a caller that finds it already used by
+    /// someone else just returns.
+    async fn recover(&self, profile: &str) -> Result<()> {
+        if !self.recovery.lock().unwrap().contains_key(profile) {
+            return Ok(());
+        }
+        let _held = self.profile_lock(profile).lock_owned().await;
+        let Some(rec) = self.recovery.lock().unwrap().get(profile).cloned() else { return Ok(()) };
+        let plan: Vec<Saved> = {
+            let inner = self.state.inner.lock().unwrap();
+            rec.into_iter().filter(|s| inner.dead.get(&s.id).is_some_and(|p| p == profile)).collect()
+        };
+        if !plan.is_empty() {
+            let existing = self.browsers.lock().unwrap().get(profile).cloned();
+            let live = match existing {
+                Some(e) if e.alive() => Some(e),
+                Some(e) => {
+                    self.drop_browser(profile, &e.cdp).await;
+                    None
+                }
+                None => None,
+            };
+            match live {
+                Some(e) => self.reopen_into(profile, &e, &plan, false).await?,
+                None => self.open_plan(profile, self.display, false, &plan).await?,
+            }
+        }
+        self.recovery.lock().unwrap().remove(profile);
+        Ok(())
     }
 
     /// Wait (bounded) for a `show`/`hide` of this profile to finish.
@@ -890,10 +928,9 @@ impl BrowserPool {
             bail!("invalid_profile: '{profile}' (use a-z, 0-9, '-'; max 32; no leading '-')");
         }
         check_url(url)?;
-        if self.recovery.lock().unwrap().contains_key(profile) {
-            // A failed `show`/`hide` left tabs to bring back.
-            let _ = self.relaunch(profile, self.display, false).await;
-        }
+        // A failed `show`/`hide` left tabs to bring back (a new browser is
+        // launched below if this can't).
+        let _ = self.recover(profile).await;
         // Launch, target creation and registration are one step per profile.
         let lock = self.profile_lock(profile);
         let guard = lock.lock().await;
@@ -1234,6 +1271,9 @@ impl BrowserPool {
     /// tabs reopened as for `show`. Also brings back the tabs of a shown
     /// browser the owner closed.
     pub async fn hide(&self, profile: &str) -> Result<()> {
+        // Tabs left by a failed relaunch go back into a running browser
+        // first; `relaunch` picks up whatever this couldn't.
+        let _ = self.recover(profile).await;
         self.relaunch(profile, self.display, false).await
     }
 
@@ -1429,54 +1469,7 @@ impl BrowserPool {
     /// stay registered, so a second attempt can rebind them.
     async fn open_plan(&self, profile: &str, display: Display, handoff: bool, plan: &[Saved]) -> Result<()> {
         let entry = self.launch_entry(profile, display, handoff).await?;
-        let r: Result<()> = async {
-            let start = Self::adopt_start_page(&entry).await?;
-            let mut start_used = false;
-            let mut opened: Vec<(String, String)> = Vec::new(); // (session, url)
-            for (i, s) in plan.iter().enumerate() {
-                let target = if i == 0 {
-                    start.clone()
-                } else {
-                    let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
-                    r["targetId"].as_str().context("no targetId")?.to_owned()
-                };
-                let (session, frame) = Self::setup_page(&entry, &target).await?;
-                // Only pages an agent could open itself are reopened (no
-                // `file:`, `chrome:`, error pages): the rest stay blank.
-                let url = if check_url(&s.url).is_ok() { s.url.clone() } else { "about:blank".to_owned() };
-                if self.rebind(profile, &entry, s, &target, session.clone(), frame, &url) {
-                    start_used |= i == 0;
-                    opened.push((session, url));
-                } else if i > 0 {
-                    let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
-                }
-            }
-            // The start page nobody took, unless closing it would leave
-            // the browser without a page.
-            if !start_used && !opened.is_empty() {
-                let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": start })).await;
-            }
-            // Load them all at once, waiting a bounded time for them to settle.
-            let end = Instant::now() + REOPEN_SETTLE.min(self.settle_max);
-            let mut loads = Vec::new();
-            for (session, url) in opened.iter().filter(|(_, u)| u != "about:blank") {
-                let (cdp, session, url) = (entry.cdp.clone(), session.clone(), url.clone());
-                loads.push(tokio::spawn(async move {
-                    if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
-                        let _ =
-                            crate::settle::wait(&cdp, &session, end.saturating_duration_since(Instant::now())).await;
-                    }
-                }));
-            }
-            for l in loads {
-                let _ = l.await;
-            }
-            if let Some((session, _)) = opened.first() {
-                let _ = entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await;
-            }
-            Ok(())
-        }
-        .await;
+        let r = self.reopen_into(profile, &entry, plan, true).await;
         if r.is_err() {
             {
                 let mut b = self.browsers.lock().unwrap();
@@ -1487,6 +1480,58 @@ impl BrowserPool {
             Self::close_entry(&entry).await;
         }
         r
+    }
+
+    /// Open one page per `plan` tab in `entry` and rebind the tab to it,
+    /// then load the URLs. `fresh`: the browser was just launched, so its
+    /// start page is used for the first tab and the first tab is brought to
+    /// front. The caller holds the profile lock.
+    async fn reopen_into(&self, profile: &str, entry: &Arc<Entry>, plan: &[Saved], fresh: bool) -> Result<()> {
+        let start = if fresh { Some(Self::adopt_start_page(entry).await?) } else { None };
+        let mut start_used = false;
+        let mut opened: Vec<(String, String)> = Vec::new(); // (session, url)
+        for (i, s) in plan.iter().enumerate() {
+            let target = if let (0, Some(start)) = (i, &start) {
+                start.clone()
+            } else {
+                let r = entry.cdp.call(None, "Target.createTarget", json!({ "url": "about:blank" })).await?;
+                r["targetId"].as_str().context("no targetId")?.to_owned()
+            };
+            let (session, frame) = Self::setup_page(entry, &target).await?;
+            // Only pages an agent could open itself are reopened (no
+            // `file:`, `chrome:`, error pages): the rest stay blank.
+            let url = if check_url(&s.url).is_ok() { s.url.clone() } else { "about:blank".to_owned() };
+            let is_start = start.as_deref() == Some(target.as_str());
+            if self.rebind(profile, entry, s, &target, session.clone(), frame, &url) {
+                start_used |= is_start;
+                opened.push((session, url));
+            } else if !is_start {
+                let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
+            }
+        }
+        // The start page nobody took, unless closing it would leave
+        // the browser without a page.
+        if let Some(start) = start.filter(|_| !start_used && !opened.is_empty()) {
+            let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": start })).await;
+        }
+        // Load them all at once, waiting a bounded time for them to settle.
+        let end = Instant::now() + REOPEN_SETTLE.min(self.settle_max);
+        let mut loads = Vec::new();
+        for (session, url) in opened.iter().filter(|(_, u)| u != "about:blank") {
+            let (cdp, session, url) = (entry.cdp.clone(), session.clone(), url.clone());
+            loads.push(tokio::spawn(async move {
+                if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
+                    let _ = crate::settle::wait(&cdp, &session, end.saturating_duration_since(Instant::now())).await;
+                }
+            }));
+        }
+        for l in loads {
+            let _ = l.await;
+        }
+        if let Some((session, _)) = opened.first().filter(|_| fresh) {
+            let _ = entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await;
+        }
+        Ok(())
     }
 
     /// Point tab `s.id` at a new page: a live tab keeps its id, lock and ref
