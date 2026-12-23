@@ -184,9 +184,9 @@ After an agent finishes a task by driving pages, Valet can turn the network call
 
 1. **Spike: Google sign-in.** Done: Google accepted a sign-in in CDP-enabled Chromium, and the restarted profile stayed signed in on both a private display and headless. Try it with `valet spike signin` then `valet spike check`.
 2. **Core daemon.** Done: profiles, `open` / `snapshot` / `act` / `navigate`, MCP server and CLI, audit log, client tokens.
-3. **1Password service account.** Done: agent vault, host-bound fill, one-time codes, `login()`.
-4. **Handoff.** Notifications, visible window on demand, confirmations.
-5. **1Password desktop fallback.** Per-use approval and "move to agent vault".
+3. **1Password login.** Done: `login()` signs a tab in with a login from your 1Password (desktop-app approval by default, service account optional), host-bound, with one-time codes. Out of sight, passkey requests are answered "no passkey here" so sites fall back to a password; verified on a real Google sign-in.
+4. **Handoff.** Notifications, visible window on demand, confirmations, the 1Password extension for your own passkeys.
+5. **Valet-owned passkeys.** Valet registers its own passkey on an account (shown there as a separate, revocable device), keeps the key in 1Password, and signs in with it unattended.
 6. **First real task.** A Play Console or App Store Connect chore, run with no window.
 7. **Learning site APIs.**
 

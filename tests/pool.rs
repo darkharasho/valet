@@ -769,3 +769,65 @@ async fn screenshot_waits_for_tab_lock() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn passkey_requests_fail_fast_so_sites_fall_back() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let html = r#"<html><head><title>pk</title></head><body><h1>pk</h1><script>
+      window.pk = (async () => {
+        const t = Date.now();
+        try {
+          await navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32),
+            allowCredentials: [{ type: 'public-key', id: new Uint8Array(16) }], timeout: 60000 } });
+          return 'resolved';
+        } catch (e) { return e.name + ' ' + (Date.now() - t); }
+      })();
+    </script></body></html>"#;
+    let base = common::serve_html(vec![("/pk", html.to_string())]).await;
+    // A secure context is needed for WebAuthn; localhost counts as one.
+    let base = base.replace("127.0.0.1", "localhost");
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-passkey", &format!("{base}/pk")).await?;
+        let h = pool.tab_handle("t1").await?;
+        let v = h
+            .cdp
+            .call(Some(&h.session), "Runtime.evaluate", json!({"expression": "window.pk", "awaitPromise": true, "returnByValue": true}))
+            .await?;
+        let out = v["result"]["value"].as_str().unwrap_or_default().to_owned();
+        let mut it = out.split(' ');
+        assert_eq!(it.next(), Some("NotAllowedError"), "{out}");
+        let ms: u64 = it.next().unwrap_or("99999").parse().unwrap_or(99999);
+        assert!(ms < 10_000, "passkey request should fail fast, took {ms} ms");
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn browser_ui_pages_are_not_tabs() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", page("Page A"))]).await;
+    let pool = BrowserPool::new(Display::Headless);
+    let r: anyhow::Result<()> = async {
+        pool.open("pool-chromeui", &format!("{base}/a")).await?;
+        let h = pool.tab_handle("t1").await?;
+        h.cdp.call(None, "Target.createTarget", json!({"url": "chrome://version"})).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let tabs = pool.tabs().await?;
+        assert!(tabs.iter().all(|t| !t.url.starts_with("chrome")), "{:?}", tabs.iter().map(|t| &t.url).collect::<Vec<_>>());
+        assert_eq!(tabs.iter().filter(|t| t.profile == "pool-chromeui").count(), 1);
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

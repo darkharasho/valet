@@ -114,6 +114,9 @@ struct Entry {
     browser: Mutex<Option<Browser>>,
     /// User agent to present (headless mode only).
     ua: Option<String>,
+    /// Answer passkey requests with an empty virtual authenticator (out of
+    /// sight nobody can complete one; sites then offer other sign-ins).
+    stub_passkeys: bool,
 }
 
 impl Entry {
@@ -267,6 +270,14 @@ fn stabilize(t: &mut Tab, snap: &mut Snapshot) {
     snap.refs = refs;
 }
 
+/// Chrome's own pages (sign-in intercepts, settings, devtools) are part of
+/// the browser, not tabs an agent works with.
+fn browser_ui(url: &str) -> bool {
+    ["chrome:", "chrome-untrusted:", "devtools:", "chrome-extension:", "chrome-search:"]
+        .iter()
+        .any(|p| url.starts_with(p))
+}
+
 /// Agents may only send tabs to http(s) pages or exactly `about:blank`:
 /// `file:` would read local files and `chrome:` pages expose saved
 /// passwords and settings. (Navigations a page starts itself are the
@@ -380,7 +391,8 @@ impl BrowserPool {
         } else {
             None
         };
-        let entry = Arc::new(Entry { cdp, browser: Mutex::new(Some(browser)), ua });
+        let stub_passkeys = self.display != Display::Visible;
+        let entry = Arc::new(Entry { cdp, browser: Mutex::new(Some(browser)), ua, stub_passkeys });
         self.browsers.lock().unwrap().insert(profile.to_owned(), entry.clone());
         Ok((entry, true))
     }
@@ -400,6 +412,25 @@ impl BrowserPool {
         // wrapper handing focus to its input) are not delivered. Left on, so
         // nothing is ever blurred by turning it off.
         entry.cdp.call(s, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true })).await?;
+        if entry.stub_passkeys {
+            // No UI, and an authenticator with no credentials: a passkey
+            // request fails at once with NotAllowedError, as if the user had
+            // no passkey here, so the site falls back (password, code).
+            entry.cdp.call(s, "WebAuthn.enable", json!({ "enableUI": false })).await?;
+            entry
+                .cdp
+                .call(
+                    s,
+                    "WebAuthn.addVirtualAuthenticator",
+                    // It can neither hold a passkey (no resident keys) nor
+                    // verify a user, so a site's "create a passkey" fails too:
+                    // nothing gets registered on the owner's account.
+                    json!({ "options": { "protocol": "ctap2", "transport": "internal", "hasResidentKey": false,
+                        "hasUserVerification": false, "isUserVerified": false,
+                        "automaticPresenceSimulation": true } }),
+                )
+                .await?;
+        }
         let tree = entry.cdp.call(s, "Page.getFrameTree", json!({})).await?;
         let frame = tree["frameTree"]["frame"]["id"].as_str().unwrap_or_default().to_owned();
         Ok((session, frame))
@@ -957,7 +988,7 @@ impl BrowserPool {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|t| t["type"] == "page")
+                .filter(|t| t["type"] == "page" && !browser_ui(t["url"].as_str().unwrap_or_default()))
                 .map(|t| {
                     let s = |k: &str| t[k].as_str().unwrap_or_default().to_owned();
                     (s("targetId"), s("url"), s("title"))
