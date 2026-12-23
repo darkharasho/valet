@@ -709,4 +709,12 @@ mod approval {
         );
         denied("act-hover", page, "group \"Row\"", 0, "Delete on").await;
     }
+
+    #[tokio::test]
+    async fn hover_makes_other_element_cover_target_asks() {
+        let page = format!(
+            "<html><head><style>a.x.on::after{{content:'';position:fixed;left:0;top:0;width:100%;height:100%}}</style></head><body><script>function fire(){{{H1}}}</script><h1>Before</h1><button onmouseover=\"document.getElementById('d').classList.add('on')\">Next</button> <a id=\"d\" class=\"x\" href=\"#\" onclick=\"fire()\">Delete</a></body></html>"
+        );
+        denied("act-cover", page, "button \"Next\"", 0, "Delete on").await;
+    }
 }

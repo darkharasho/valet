@@ -486,18 +486,25 @@ async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<Under
             opaque = Some(frame_label(end));
         }
     } else {
-        // Not under the target (a label for it, or a node we can't place):
-        // read the whole target, and the hit too when we can.
+        // Not under the target (a label for it, or something that now covers
+        // it): what is clicked is the hit, so read it. Fail closed.
         names_of(h, root, true, &mut names).await?;
-        if let Ok(d) = h
-            .cdp
-            .call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": hit, "depth": -1, "pierce": true }))
-            .await
-        {
-            let _ = names_of(h, &d["node"], true, &mut names).await;
-            if is_frame(&d["node"]) && !d["node"]["contentDocument"].is_object() {
-                opaque = Some(frame_label(&d["node"]));
-            }
+        let doc = h.cdp.call(Some(&h.session), "DOM.getDocument", json!({ "depth": -1, "pierce": true })).await?;
+        let mut hp = Vec::new();
+        if !path_to(&doc["root"], hit, &mut hp) {
+            bail!("the node under the click isn't in the document");
+        }
+        // A pseudo-element is part of its parent element.
+        while hp.len() > 1 && hp.last().is_some_and(|n| n["pseudoType"].is_string()) {
+            hp.pop();
+        }
+        let last = hp.len() - 1;
+        for (i, n) in hp.iter().enumerate().skip(last.saturating_sub(4)) {
+            names_of(h, n, i == last, &mut names).await?;
+        }
+        let end = hp[last];
+        if is_frame(end) && !end["contentDocument"].is_object() {
+            opaque = Some(frame_label(end));
         }
     }
     names.retain(|n| !n.trim().is_empty());
