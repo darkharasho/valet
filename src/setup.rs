@@ -125,11 +125,9 @@ pub fn register_claude(client: &str) -> Result<()> {
         bail!("the claude CLI isn't on PATH; install Claude Code first");
     }
     let path = crate::auth::clients_path();
-    let mut clients = crate::auth::Clients::load(&path)?;
-    let token = clients.add(client).with_context(|| {
+    let token = crate::auth::Clients::update(&path, |c| c.add(client)).with_context(|| {
         format!("couldn't add client {client:?} (if it exists: valet client remove {client}, then run this again)")
     })?;
-    clients.save(&path)?;
     let exe = std::env::current_exe().context("finding the valet binary")?;
     let status = Command::new("claude")
         .args(["mcp", "add", "valet", "--scope", "user", "-e"])
@@ -141,9 +139,7 @@ pub fn register_claude(client: &str) -> Result<()> {
         .context("running claude mcp add")?;
     if !status.success() {
         // Don't leave an unused token behind.
-        let mut clients = crate::auth::Clients::load(&path)?;
-        let _ = clients.remove(client);
-        clients.save(&path)?;
+        let _ = crate::auth::Clients::update(&path, |c| c.remove(client));
         bail!("claude mcp add failed (already registered? try: claude mcp remove valet --scope user)");
     }
     Ok(())

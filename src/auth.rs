@@ -70,10 +70,45 @@ impl Clients {
     }
 
     /// Atomic save: write a 0600 temp file in the same dir, then rename.
+    /// Load, change and save under an exclusive lock, so concurrent
+    /// updates (two `valet client add`s, say) never lose each other's
+    /// change.
+    pub fn update<T>(path: &Path, f: impl FnOnce(&mut Clients) -> Result<T>) -> Result<T> {
+        use std::os::fd::AsRawFd;
+        let dir = path.parent().context("clients path has no parent")?;
+        paths::private_dir(dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(".clients.lock"))
+            .context("opening the clients lock")?;
+        // Released when `lock` is dropped (closing the file).
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("locking the clients file");
+        }
+        let mut clients = Clients::load(path)?;
+        let out = f(&mut clients)?;
+        clients.save(path)?;
+        drop(lock);
+        Ok(out)
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         let dir = path.parent().context("clients path has no parent")?;
         paths::private_dir(dir)?;
-        let tmp = dir.join(format!(".clients.json.{}.tmp", std::process::id()));
+        // Unique per save: two saves in one process (or a stale file from a
+        // crash) never share a temp file.
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).context("random temp name")?;
+        let tmp = dir.join(format!(
+            ".clients.json.{}.{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            u64::from_le_bytes(rnd)
+        ));
         let result = (|| -> Result<()> {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
@@ -179,4 +214,32 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert!(Clients::load(&d.path().join("none.json")).unwrap().names().is_empty());
     }
+
+    #[test]
+    fn concurrent_updates_all_land() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("clients.json");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    Clients::update(&p, |c| c.add(&format!("c{i}")).map(|_| ())).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut names = Clients::load(&p).unwrap().names();
+        names.sort();
+        assert_eq!(names.len(), 16, "{names:?}");
+        let leftovers: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
 }

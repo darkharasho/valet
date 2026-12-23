@@ -31,10 +31,7 @@ fn new_client(name: &str) -> String {
     home();
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = clients_path();
-    let mut c = Clients::load(&path).unwrap();
-    let t = c.add(name).unwrap();
-    c.save(&path).unwrap();
-    t
+    Clients::update(&path, |c| c.add(name)).unwrap()
 }
 
 fn audit_text() -> String {
@@ -501,9 +498,7 @@ async fn clients_reload_without_restart() {
     c2.call("tabs", json!({})).await.unwrap();
     // Removing a client takes effect too.
     let path = clients_path();
-    let mut all = Clients::load(&path).unwrap();
-    all.remove("rl-second").unwrap();
-    all.save(&path).unwrap();
+    Clients::update(&path, |c| c.remove("rl-second")).unwrap();
     let e = c2.call("tabs", json!({})).await.unwrap_err();
     assert!(e.to_string().starts_with("unauthorized:"), "{e}");
     d.stop(&first).await;

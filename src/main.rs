@@ -131,22 +131,19 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Mcp => mcp::run_stdio(std::env::var("VALET_TOKEN").ok()).await,
         Cmd::Client { action } => {
             let path = auth::clients_path();
-            let mut clients = auth::Clients::load(&path)?;
             match action {
                 ClientAction::Add { name } => {
-                    let token = clients.add(&name)?;
-                    clients.save(&path)?;
+                    let token = auth::Clients::update(&path, |c| c.add(&name))?;
                     println!("{token}");
                     eprintln!("Set VALET_TOKEN for this client. The token is not shown again.");
                 }
                 ClientAction::List => {
-                    for n in clients.names() {
+                    for n in auth::Clients::load(&path)?.names() {
                         println!("{n}");
                     }
                 }
                 ClientAction::Remove { name } => {
-                    clients.remove(&name)?;
-                    clients.save(&path)?;
+                    auth::Clients::update(&path, |c| c.remove(&name))?;
                 }
             }
             Ok(())
