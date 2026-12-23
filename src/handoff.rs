@@ -14,30 +14,69 @@ const POLL: Duration = Duration::from_millis(500);
 /// document of a tab gets the same world (so a click is seen on any page).
 const BAR_WORLD: &str = "valet-done-bar";
 
-/// The floating "Valet: Done" bar. Runs in `BAR_WORLD`, so page script can't
-/// call into it; only a trusted (real) click counts; it comes back if the
-/// page removes it.
+/// The handoff overlay: a glowing frame around the window (clicks pass
+/// through it) and a "Valet needs you" card with an "I'm done" button, so
+/// it can't be mistaken for the site's own UI. Runs in `BAR_WORLD`, so page
+/// script can't call into it; only a trusted (real) click counts; it comes
+/// back if the page removes it. `__REASON__` is replaced with a JSON string.
 const BAR_JS: &str = r#"(() => {
   if (globalThis.__valetBar) return;
   globalThis.__valetBar = true;
+  const reason = __REASON__;
   let host = null;
+  const css = `
+    :host { all: initial; }
+    .frame { position: fixed; inset: 0; pointer-events: none; z-index: 2147483646;
+      border: 4px solid #f5a524; box-shadow: inset 0 0 24px rgba(245,165,36,.55);
+      animation: glow 2s ease-in-out infinite; }
+    .card { position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; box-sizing: border-box;
+      width: 300px; padding: 12px 14px; border-radius: 12px; background: #111418; color: #f2f2f2;
+      border: 2px solid #f5a524; box-shadow: 0 6px 24px rgba(0,0,0,.45);
+      font: 13px/1.35 system-ui, sans-serif; display: flex; flex-direction: column; gap: 8px; }
+    .head { font-weight: 700; font-size: 14px; color: #f5a524; letter-spacing: .02em; }
+    .why { color: #d6d6d6; overflow-wrap: anywhere; max-height: 5.4em; overflow: hidden; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .hint { color: #9aa0a6; font-size: 11px; }
+    button { all: initial; cursor: pointer; font: 700 14px system-ui, sans-serif; color: #111418;
+      background: #f5a524; padding: 9px 16px; border-radius: 8px;
+      animation: pulse 1.6s ease-in-out infinite; }
+    button.done { background: #3fb950; animation: none; }
+    @keyframes glow { 50% { box-shadow: inset 0 0 40px rgba(245,165,36,.8); } }
+    @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(245,165,36,.35); } }`;
   const make = () => {
     const root = document.documentElement;
     if (!root) return;
     host = document.createElement('div');
-    host.style.cssText = 'all:initial;position:fixed;right:16px;bottom:16px;z-index:2147483647';
     const sr = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = css;
+    const frame = document.createElement('div');
+    frame.className = 'frame';
+    const card = document.createElement('div');
+    card.className = 'card';
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.textContent = '◆ Valet needs you';
+    const why = document.createElement('div');
+    why.className = 'why';
+    why.textContent = reason;
+    const row = document.createElement('div');
+    row.className = 'row';
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = 'Or close this window';
     const b = document.createElement('button');
-    b.textContent = globalThis.__valetDone ? 'Done ✓' : 'Valet: Done';
-    b.title = 'Tell Valet you are finished with this tab';
-    b.style.cssText = 'all:initial;font:600 14px system-ui,sans-serif;padding:10px 16px;border-radius:8px;' +
-      'background:#1f6feb;color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.35);cursor:pointer';
+    const done = () => { b.textContent = 'Done ✓'; b.className = 'done'; };
+    b.textContent = "I'm done";
+    if (globalThis.__valetDone) done();
     b.addEventListener('click', e => {
       if (!e.isTrusted) return;
       globalThis.__valetDone = true;
-      b.textContent = 'Done ✓';
+      done();
     });
-    sr.appendChild(b);
+    row.append(hint, b);
+    card.append(head, why, row);
+    sr.append(style, frame, card);
     root.appendChild(host);
   };
   const ensure = () => { if (!host || !host.isConnected) make(); };
@@ -45,6 +84,13 @@ const BAR_JS: &str = r#"(() => {
   else ensure();
   setInterval(ensure, 1000);
 })()"#;
+
+/// The overlay script with the agent's reason in it (as a JSON string, so
+/// nothing in the reason can break out of it).
+fn bar_js(reason: &str) -> String {
+    let r = serde_json::to_string(&cap_reason(reason)).unwrap_or_else(|_| "\"\"".into());
+    BAR_JS.replace("__REASON__", &r)
+}
 pub const REASON_MAX: usize = 120;
 const TITLE_MAX: usize = 80;
 
@@ -159,7 +205,7 @@ pub async fn wait_human(
         Ok(Ok(())) => {
             // `show` fronts the first tab; the owner needs this one.
             let _ = pool.bring_to_front(tab).await;
-            install_bar(pool, &profile).await;
+            install_bar(pool, &profile, reason).await;
             Ok(wait(pool, n, &profile, &body, timeout).await)
         }
         Ok(Err(e)) => Err(e),
@@ -209,20 +255,21 @@ async fn bar_context(h: &crate::pool::TabHandle) -> Option<i64> {
 /// Puts the Done bar on every tab of the shown profile, now and on each
 /// page it loads. Best effort: without it the notification and closing the
 /// window still work.
-async fn install_bar(pool: &BrowserPool, profile: &str) {
+async fn install_bar(pool: &BrowserPool, profile: &str, reason: &str) {
+    let js = bar_js(reason);
     for h in profile_tabs(pool, profile).await {
         let _ = h
             .cdp
             .call(
                 Some(&h.session),
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({ "source": BAR_JS, "worldName": BAR_WORLD }),
+                serde_json::json!({ "source": js, "worldName": BAR_WORLD }),
             )
             .await;
         if let Some(ctx) = bar_context(&h).await {
             let _ = h
                 .cdp
-                .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({ "expression": BAR_JS, "contextId": ctx }))
+                .call(Some(&h.session), "Runtime.evaluate", serde_json::json!({ "expression": js, "contextId": ctx }))
                 .await;
         }
     }
