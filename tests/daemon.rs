@@ -825,6 +825,14 @@ async fn client_hanging_up_ends_wait_human() {
         // The agent gives up: the window must go away now, not in 5 minutes.
         drop(conn);
         assert!(eventually(20, || shown.iter().all(|p| !proc_alive(*p))).await, "shown browser still up");
+        // The dropped request still leaves an audit line.
+        let cancelled = |l: &serde_json::Value| {
+            l["client"] == "hangup-wait-client" && l["method"] == "wait_human" && l["ok"] == false && l["error"] == "cancelled"
+        };
+        assert!(
+            eventually(10, || audit_text().lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|l| cancelled(&l))).await,
+            "no audit line for the cancelled wait_human"
+        );
         assert!(eventually(20, || !profile_pids(p).is_empty()).await, "browser not back out of sight");
         // Another client's handoff on the profile isn't blocked.
         std::fs::write(notify.path().join("reply"), "done")?;

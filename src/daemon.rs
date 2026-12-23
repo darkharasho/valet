@@ -390,6 +390,37 @@ fn base_entry(client: &str, method: &str) -> AuditEntry {
     }
 }
 
+/// Writes a request's audit entry exactly once: normally when the request
+/// finishes, or, if its work is dropped (the client hung up or cancelled),
+/// as `ok:false, error:"cancelled"` with whatever the request had recorded
+/// so far (an approved click or typed password must not go unlogged).
+struct AuditGuard<'a> {
+    audit: Option<&'a Audit>,
+    entry: AuditEntry,
+    recorded: bool,
+}
+
+impl AuditGuard<'_> {
+    fn record(&mut self) {
+        self.recorded = true;
+        if let Some(a) = self.audit
+            && let Err(e) = a.record(&self.entry)
+        {
+            eprintln!("valet: audit write failed: {e}");
+        }
+    }
+}
+
+impl Drop for AuditGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.entry.ok = false;
+            self.entry.error = Some("cancelled".into());
+            self.record();
+        }
+    }
+}
+
 async fn handle(ctx: &Ctx, req: Request) -> Response {
     let id = req.id;
     if req.method == "ping" {
@@ -398,19 +429,15 @@ async fn handle(ctx: &Ctx, req: Request) -> Response {
     let Some(client) = ctx.clients.verify(&req.token) else {
         return Response::err(id, "unauthorized", "missing or invalid token");
     };
-    let mut entry = base_entry(&client, &req.method);
-    let result = dispatch(ctx, &req.method, req.params, &mut entry).await;
+    let mut g = AuditGuard { audit: ctx.audit.as_ref(), entry: base_entry(&client, &req.method), recorded: false };
+    let result = dispatch(ctx, &req.method, req.params, &mut g.entry).await;
     if let Err(e) = &result {
-        entry.ok = false;
+        g.entry.ok = false;
         let msg = e.to_string();
         // Never keep anything beyond the code for `act`, which handles typed text.
-        entry.error = Some(if req.method == "act" { crate::rpc::split_code(&msg).0 } else { msg });
+        g.entry.error = Some(if req.method == "act" { crate::rpc::split_code(&msg).0 } else { msg });
     }
-    if let Some(a) = &ctx.audit
-        && let Err(e) = a.record(&entry)
-    {
-        eprintln!("valet: audit write failed: {e}");
-    }
+    g.record();
     match result {
         Ok(v) => Response::ok(id, v),
         Err(e) => Response::from_error(id, &e),
