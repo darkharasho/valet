@@ -3,7 +3,7 @@
 //! Matching is security-critical: it decides where a credential may be typed.
 //! Exact host only, `https` only; anything unparsable fails closed.
 
-use crate::config::OpConfig;
+use crate::config::{OpConfig, OpMode};
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -364,13 +364,34 @@ impl Op {
         *self.list.lock().await = None;
     }
 
-    /// Run an item command with the token in env; errors are scrubbed.
-    /// An error that looks like the token itself failed (changed, expired,
-    /// revoked) drops the cached token, so the next call re-reads it.
+    /// `args` plus `--vault`/`--account` when configured.
+    fn scoped<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
+        let mut v = args.to_vec();
+        if !self.cfg.vault.is_empty() {
+            v.extend(["--vault", self.cfg.vault.as_str()]);
+        }
+        if !self.cfg.account.is_empty() {
+            v.extend(["--account", self.cfg.account.as_str()]);
+        }
+        v
+    }
+
+    /// Run an item command; errors are scrubbed. Desktop mode goes through
+    /// the owner's 1Password app (which may ask them to approve, so it gets
+    /// the long timeout). Service-account mode puts the token in env; an
+    /// error that looks like the token failed drops it for a re-read.
     async fn item_cmd(&self, args: &[&str]) -> Result<Out> {
+        let args = self.scoped(args);
+        if self.cfg.mode == OpMode::Desktop {
+            let out = self.run(&args, None, self.read_timeout).await?;
+            if !out.ok {
+                return Ok(Out { ok: false, stdout: String::new(), stderr: scrub(&out.stderr, None) });
+            }
+            return Ok(out);
+        }
         let mut g = self.ensure_token().await?;
         let tok = g.as_ref();
-        let out = self.run(args, tok, self.other_timeout).await?;
+        let out = self.run(&args, tok, self.other_timeout).await?;
         if !out.ok {
             // Caller decides whether a failure is meaningful; scrub stderr now.
             let stderr = scrub(&out.stderr, tok.map(|t| t.expose()));
@@ -394,14 +415,7 @@ impl Op {
             return Ok(v.clone());
         }
         let out = self
-            .item_cmd(&[
-                "item",
-                "list",
-                "--vault",
-                &self.cfg.vault,
-                "--format",
-                "json",
-            ])
+            .item_cmd(&["item", "list", "--categories", "Login", "--format", "json"])
             .await?;
         if !out.ok {
             return Err(unavailable(&out.stderr));
@@ -413,16 +427,7 @@ impl Op {
 
     pub async fn credentials(&self, id: &str) -> Result<Credentials> {
         let out = self
-            .item_cmd(&[
-                "item",
-                "get",
-                id,
-                "--vault",
-                &self.cfg.vault,
-                "--reveal",
-                "--format",
-                "json",
-            ])
+            .item_cmd(&["item", "get", id, "--reveal", "--format", "json"])
             .await?;
         if !out.ok {
             return Err(unavailable(&out.stderr));
@@ -463,7 +468,7 @@ impl Op {
     /// Current one-time code; `None` when the item has none.
     pub async fn otp(&self, id: &str) -> Result<Option<Secret>> {
         let out = self
-            .item_cmd(&["item", "get", id, "--vault", &self.cfg.vault, "--otp"])
+            .item_cmd(&["item", "get", id, "--otp"])
             .await?;
         if out.ok {
             let code = out.stdout.trim().to_string();

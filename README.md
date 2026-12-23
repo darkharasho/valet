@@ -44,57 +44,60 @@ Valet is a Rust daemon that drives Chromium over the Chrome DevTools Protocol (C
 
 ## Profiles
 
-Each identity gets its own saved Chromium profile (for example `apple-dev`, `google-dev`, `personal`), so cookies and "trust this device" flags survive restarts. Any profile may use any matching item in the Agent Browser vault.
+Each identity gets its own saved Chromium profile (for example `apple-dev`, `google-dev`, `personal`), so cookies and "trust this device" flags survive restarts. Any profile may use any matching login from 1Password.
 
 ## 1Password
 
 Valet fills credentials itself. No password or one-time code ever reaches the agent, a log or a network capture.
 
-- **Service account (unattended):** read-only access to one "Agent Browser" vault. It can't see the Personal vault or any other vault.
-- **Desktop app (per use):** for a login outside that vault, Valet asks you to approve with 1Password's biometric unlock, uses the item once, then offers to move it into the agent vault.
+By default Valet goes through your 1Password desktop app, the same way the `op` CLI does in a terminal: the first time it needs a login, 1Password asks you to approve (fingerprint or password), and the approval lasts a while after that. It searches the Login items in all your vaults; nothing needs moving.
 
 **Login flow:** detect the sign-in form → find items saved for the page's exact host → type username and password → enter the one-time code if the item has one → hand off for push, SMS or trusted-device codes. The agent gets back `logged_in`, `needs_human` or `no_match`.
 
 **Host binding:** an item is only ever filled on a host saved on it, whatever the agent asks. The match is exact: the page's host must equal the host of one of the item's websites (https only; ports and paths are ignored), with no subdomain matching, so a user-content host like `sites.google.com` can't phish a parent-domain login. Each item therefore needs its sign-in host listed as a website, for example `https://accounts.google.com` for a Google login. No tool returns a secret.
 
-### One-time setup
+### Setup
 
-Do this once, as the owner. Nothing below prints the service-account token.
+1. In the 1Password app, turn on **Settings → Developer → Integrate with 1Password CLI**.
+2. Make sure each login Valet should use lists its sign-in host as a website (`https://accounts.google.com` for Google).
+3. Run `valet op check`. Approve the 1Password prompt; it lists each login with the hosts it may sign in on (never a secret) and warns about items whose websites look like bare parent domains.
 
-1. Create the vault: `op vault create "Agent Browser"`.
-2. Move the logins Valet may use into it, starting with your Google developer login. Make sure each lists its sign-in host as a website (`https://accounts.google.com` for Google). Moving keeps one copy, so your own autofill keeps working.
-3. Create a read-only service account on that vault and save its token straight into your Private vault. This needs `jq`. The token goes through a pipe into a JSON item template, never to the terminal:
+Run `valet op check` at the start of a session, while you are at the machine, so the approval happens while you are watching. When an agent's `login` needs approval and you aren't there, it waits up to 60 seconds, then returns `onepassword_unavailable` and the next call asks again.
+
+Valet runs the `op` CLI. A daemon started by an MCP client inherits that client's environment, so `op` must be on its `PATH`; otherwise set `VALET_OP` to the full path of `op`.
+
+Optional settings go in `~/.config/valet/config.json`:
+
+```json
+{ "onepassword": { "vault": "Personal", "account": "my.1password.com" } }
+```
+
+- `vault`: search only this vault (default: all vaults).
+- `account`: which 1Password account to use when you are signed in to several (default: `op`'s own default).
+
+### Unattended: service account (optional)
+
+For logins with nobody at the machine, Valet can use a read-only 1Password service account instead. Service accounts can't see your Personal vault, so the logins go into a dedicated vault.
+
+1. `op vault create "Agent Browser"`, and move the logins Valet may use into it.
+2. Create the service account read-only on that vault and save its token into your Personal vault without printing it (needs `jq`):
 
    ```
    op service-account create valet --vault "Agent Browser:read_items" --raw \
      | jq -Rn '{title: "Valet service account", category: "API_CREDENTIAL",
                 fields: [{id: "credential", label: "credential", type: "CONCEALED", value: input}]}' \
-     | op item create --vault Private -
+     | op item create --vault Personal -
    ```
 
-   The token is only shown once, so if this fails, delete the service account in 1Password and run it again. To rehearse the second half first without spending a real token, feed it a dummy value; `--dry-run` previews the item without saving it:
+   The token is shown only once; if this fails, delete the service account and run it again. Or create it in the web app (Developer → Service Accounts), which can save the token into 1Password on the same screen.
+3. Set the config:
 
+   ```json
+   { "onepassword": { "mode": "service_account", "vault": "Agent Browser",
+                      "token_ref": "op://Personal/Valet service account/credential" } }
    ```
-   echo test \
-     | jq -Rn '{title: "Valet service account", category: "API_CREDENTIAL",
-                fields: [{id: "credential", label: "credential", type: "CONCEALED", value: input}]}' \
-     | op item create --vault Private - --dry-run
-   ```
 
-   Or use the web UI instead: in 1Password, open Developer → Service Accounts, create one with read access to "Agent Browser" only, and save the token into 1Password on the same screen. Then set `token_ref` (below) to the `op://<vault>/<item>/<field>` reference of the saved token (1Password shows it under the field's "Copy Secret Reference").
-
-   Individual accounts call the private vault "Personal", not "Private": use `--vault Personal` above and set `token_ref` to `op://Personal/Valet service account/credential` in `config.json`.
-4. Run `valet op check`. It reads the token and lists each item with the hosts it may sign in on; it never prints a secret. It warns about items whose websites look like bare parent domains.
-
-Valet reads `op://Private/Valet service account/credential` and the vault `Agent Browser` by default. To use other names, put them in `~/.config/valet/config.json`:
-
-```json
-{ "onepassword": { "token_ref": "op://Private/Valet service account/credential", "vault": "Agent Browser" } }
-```
-
-Valet runs the `op` CLI. A daemon started by an MCP client inherits that client's environment, so `op` must be on its `PATH`; otherwise set `VALET_OP` to the full path of `op`. If you are signed in to several 1Password accounts, set `OP_ACCOUNT` (the account's sign-in address or ID) for the daemon so `op read` picks the right one.
-
-The first `login` after the daemon starts asks the 1Password desktop app to approve reading the token. Run `valet op check` once per session, while you are at the machine, so that approval happens while you are watching. If the service-account token changes, `valet op check` re-reads it (a token that 1Password refuses is also dropped, and the next call reads it again).
+The daemon then reads the token once (one approval) and keeps it in memory. If the token changes, `valet op check` re-reads it.
 
 ## Human handoff
 

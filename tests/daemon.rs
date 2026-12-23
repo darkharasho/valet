@@ -19,7 +19,7 @@ fn home() -> &'static Path {
         let cfg = valet::config::config_path();
         std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let tmp = cfg.with_extension("json.tmp");
-        std::fs::write(&tmp, r#"{"onepassword":{"insecure_loopback_http":true}}"#).unwrap();
+        std::fs::write(&tmp, r#"{"onepassword":{"mode":"service_account","vault":"Agent Browser","insecure_loopback_http":true}}"#).unwrap();
         std::fs::rename(&tmp, &cfg).unwrap();
     });
     h

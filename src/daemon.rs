@@ -145,7 +145,7 @@ pub async fn serve_with_op(
     let cfg_path = config::config_path();
     let cfg = config::load(&cfg_path)
         .with_context(|| format!("cannot start: {} is not valid (fix or remove it)", cfg_path.display()))?;
-    let vault = cfg.onepassword.vault.clone();
+    let vault = if cfg.onepassword.vault.is_empty() { "all vaults".to_string() } else { cfg.onepassword.vault.clone() };
     let loopback = cfg.onepassword.insecure_loopback_http;
     let mut op = match op_binary {
         Some(bin) => Op::new_with_binary(cfg.onepassword, bin),

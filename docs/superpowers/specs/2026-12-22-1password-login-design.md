@@ -143,3 +143,4 @@ These supersede the rules above where they differ.
 - **Never twice:** a field kind already typed in a call is never typed again in that call.
 - **Deadline:** one `login` call's sign-in steps stop after 2 minutes (`needs_human: sign-in took too long`).
 - **Duplicate titles:** two matching items with the same title are never chosen between; cooldowns are kept per item id.
+- **Desktop approval is the default (owner's decision, 2026-12-22):** `onepassword.mode` defaults to `desktop`: no service-account token; `op` runs through the owner's 1Password app, which asks them to approve; every `op` call gets the 60 s approval timeout. `vault` defaults to empty (all vaults) and `account` is optional; item listing is limited to `--categories Login`. The service-account mode above stays available with `"mode": "service_account"`.

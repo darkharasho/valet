@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use valet::config::OpConfig;
+use valet::config::{OpConfig, OpMode};
 use valet::onepassword::Op;
 
 const TOKEN: &str = "ops_abc+def/ghi=";
@@ -43,7 +43,11 @@ impl Rig {
     }
     fn op(&self) -> Op {
         // Env for the child is set per Op, not process-wide.
-        self.with_env(Op::new_with_binary(OpConfig::default(), self.bin.clone()))
+        self.with_env(Op::new_with_binary(sa_cfg(), self.bin.clone()))
+    }
+    fn desktop_op(&self, cfg: OpConfig) -> Op {
+        std::fs::write(self.path("desktop"), "").unwrap();
+        self.with_env(Op::new_with_binary(cfg, self.bin.clone()))
     }
     fn with_env(&self, op: Op) -> Op {
         op.with_env("FAKE_OP_DIR", self.dir.path().to_str().unwrap())
@@ -52,6 +56,50 @@ impl Rig {
     fn log(&self) -> String {
         std::fs::read_to_string(self.path("log")).unwrap_or_default()
     }
+}
+
+/// The service-account setup these tests were written for.
+fn sa_cfg() -> OpConfig {
+    OpConfig { mode: OpMode::ServiceAccount, vault: "Agent Browser".into(), ..OpConfig::default() }
+}
+
+#[tokio::test]
+async fn desktop_mode_reads_no_token_and_searches_all_vaults() {
+    let r = Rig::new();
+    let op = r.desktop_op(OpConfig::default());
+    let items = op.items().await.unwrap();
+    assert!(!items.is_empty());
+    let c = op.credentials("g1").await.unwrap();
+    assert_eq!(c.password.as_ref().unwrap().expose(), "hunter2-fixture");
+    assert_eq!(op.otp("g1").await.unwrap().unwrap().expose(), "123456");
+    let log = r.log();
+    assert!(!log.lines().any(|l| l.starts_with("read ")), "no token read in desktop mode:\n{log}");
+    assert!(log.lines().all(|l| l.ends_with("| no")), "no token env in desktop mode:\n{log}");
+    assert!(!log.contains("--vault"), "all vaults by default:\n{log}");
+    assert!(log.lines().next().unwrap().contains("--categories Login"), "{log}");
+}
+
+#[tokio::test]
+async fn desktop_mode_passes_vault_and_account_when_set() {
+    let r = Rig::new();
+    let cfg = OpConfig { vault: "Personal".into(), account: "my.1password.com".into(), ..OpConfig::default() };
+    let op = r.desktop_op(cfg);
+    op.items().await.unwrap();
+    op.credentials("g1").await.unwrap();
+    let log = r.log();
+    for l in log.lines() {
+        assert!(l.contains("--vault Personal") && l.contains("--account my.1password.com"), "{l}");
+    }
+}
+
+#[tokio::test]
+async fn desktop_mode_locked_app_is_unavailable() {
+    let r = Rig::new();
+    std::fs::write(r.path("desktop_err"), "authorization prompt dismissed, please try again").unwrap();
+    let op = r.desktop_op(OpConfig::default());
+    let e = op.items().await.unwrap_err().to_string();
+    assert!(e.starts_with("onepassword_unavailable:"), "{e}");
+    assert!(e.contains("authorization prompt dismissed"), "{e}");
 }
 
 #[tokio::test]
@@ -142,7 +190,7 @@ async fn token_with_base64_chars_fully_scrubbed() {
 async fn missing_op_is_unavailable() {
     let r = Rig::new();
     let op = r.with_env(Op::new_with_binary(
-        OpConfig::default(),
+        sa_cfg(),
         "/nonexistent/op".into(),
     ));
     let t = Instant::now();

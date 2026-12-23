@@ -12,7 +12,9 @@ case "$1" in
     if [ -f "$d/read_err" ]; then cat "$d/read_err" >&2; exit 1; fi
     cat "$d/token"; exit 0 ;;
 esac
-if [ "$OP_SERVICE_ACCOUNT_TOKEN" != "$(cat "$d/token")" ]; then
+if [ -f "$d/desktop" ] && [ -z "${OP_SERVICE_ACCOUNT_TOKEN+x}" ]; then
+  [ -f "$d/desktop_err" ] && { cat "$d/desktop_err" >&2; exit 1; }
+elif [ "$OP_SERVICE_ACCOUNT_TOKEN" != "$(cat "$d/token")" ]; then
   echo "invalid service account token" >&2; exit 1
 fi
 if [ -f "$d/item_err" ]; then cat "$d/item_err" >&2; exit 1; fi

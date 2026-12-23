@@ -5,7 +5,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use valet::chrome::Display;
-use valet::config::OpConfig;
+use valet::config::{OpConfig, OpMode};
 use valet::login::{Login, LoginResult, LoginStatus};
 use valet::onepassword::Op;
 use valet::pool::BrowserPool;
@@ -298,7 +298,7 @@ impl Rig {
         self.dir.path().join(f)
     }
     fn login(&self) -> Login {
-        let op = Op::new_with_binary(OpConfig::default(), self.bin.clone())
+        let op = Op::new_with_binary(OpConfig { mode: OpMode::ServiceAccount, vault: "Agent Browser".into(), ..OpConfig::default() }, self.bin.clone())
             .with_env("FAKE_OP_DIR", self.dir.path().to_str().unwrap())
             .with_env("FAKE_OP_LOG", self.path("log").to_str().unwrap());
         Login::new(op, true)
