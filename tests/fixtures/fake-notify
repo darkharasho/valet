@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Fake `notify-send` for tests. Never shows anything.
+# Files live in $FAKE_NOTIFY_DIR, else next to this script (tests copy it into
+# a temp dir, so no process-wide env is needed):
+#   log    one line per call with all args
+#   reply  action name to print, or `sleep:<secs>` to hang
+#   pid    pid of the (possibly hanging) process
+d="${FAKE_NOTIFY_DIR:-$(dirname "$0")}"
+printf '%s\n' "$*" >> "${FAKE_NOTIFY_LOG:-$d/log}"
+r="${FAKE_NOTIFY_REPLY:-$d/reply}"
+[ -f "$r" ] || exit 0
+reply="$(cat "$r")"
+case "$reply" in
+  sleep:*) echo $$ > "$d/pid"; exec sleep "${reply#sleep:}" ;;
+  *) printf '%s\n' "$reply" ;;
+esac

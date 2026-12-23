@@ -15,3 +15,4 @@ pub mod mcp;
 pub mod config;
 pub mod onepassword;
 pub mod login;
+pub mod notify;
