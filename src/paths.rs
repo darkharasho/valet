@@ -21,7 +21,7 @@ fn valet_home() -> Option<PathBuf> {
     env_dir("VALET_HOME")
 }
 
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     if let Some(h) = valet_home() {
         return h.join("data");
     }

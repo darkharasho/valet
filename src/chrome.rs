@@ -40,9 +40,13 @@ pub fn chrome_binary() -> Result<PathBuf> {
     if let Ok(p) = std::env::var("VALET_CHROME") {
         return Ok(PathBuf::from(p));
     }
+    if let Some(p) = crate::setup::installed_chrome() {
+        return Ok(p);
+    }
+    // Fallback for development machines: a Playwright-downloaded Chromium.
     let base = crate::paths::home().join(".cache/ms-playwright");
     let mut found: Vec<PathBuf> = std::fs::read_dir(&base)
-        .with_context(|| format!("no {} (set VALET_CHROME)", base.display()))?
+        .with_context(|| "no browser installed: run `valet setup`".to_string())?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -54,7 +58,7 @@ pub fn chrome_binary() -> Result<PathBuf> {
         .filter(|p| p.exists())
         .collect();
     found.sort();
-    found.pop().context("no Chromium found; set VALET_CHROME")
+    found.pop().context("no browser installed: run `valet setup`")
 }
 
 /// A pipe as (read end, write end), both close-on-exec.

@@ -1,11 +1,11 @@
 mod cli;
 
-use valet::{auth, chrome, daemon, mcp, paths, spike};
+use valet::{auth, chrome, daemon, mcp, paths, setup, spike};
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(name = "valet", about = "Headless browser daemon for AI agents")]
+#[command(name = "valet", version, about = "Headless browser daemon for AI agents")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -34,6 +34,18 @@ enum Cmd {
     Remote(cli::Remote),
     /// Run an MCP server on stdio (token from $VALET_TOKEN).
     Mcp,
+    /// Install the browser Valet uses and check what its features need.
+    Setup {
+        /// Also add a client and register Valet's MCP server with Claude Code.
+        #[arg(long)]
+        claude: bool,
+        /// Client name for --claude.
+        #[arg(long, default_value = "claude-code")]
+        client: String,
+        /// Download the browser again even if it's installed.
+        #[arg(long)]
+        force: bool,
+    },
     /// Manage client tokens.
     Client {
         #[command(subcommand)]
@@ -99,6 +111,22 @@ async fn main() -> anyhow::Result<()> {
                 std::sync::Arc::new(valet::notify::Notifier::from_env()),
             )
             .await
+        }
+        Cmd::Setup { claude, client, force } => {
+            println!("Browser: Chrome for Testing {}", setup::CHROME_VERSION);
+            let bin = setup::install_chrome(force, None)?;
+            println!("  \u{2713} {} ({})", bin.display(), setup::browser_version(&bin)?);
+            println!("Features:");
+            for c in setup::checks() {
+                println!("  {} {}: {}", if c.ok { "\u{2713}" } else { "\u{2717}" }, c.what, c.detail);
+            }
+            if claude {
+                setup::register_claude(&client)?;
+                println!("Registered Valet with Claude Code (client {client:?}). Restart Claude Code to load it.");
+            } else {
+                println!("Next: valet setup --claude, or valet client add <name> for other agents.");
+            }
+            Ok(())
         }
         Cmd::Mcp => mcp::run_stdio(std::env::var("VALET_TOKEN").ok()).await,
         Cmd::Client { action } => {

@@ -17,3 +17,4 @@ pub mod onepassword;
 pub mod login;
 pub mod notify;
 pub mod handoff;
+pub mod setup;
