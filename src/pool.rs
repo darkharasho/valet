@@ -257,6 +257,9 @@ pub struct BrowserPool {
     fail_launches: AtomicUsize,
     /// One handoff lock per profile (`wait_human`).
     handoff_locks: Mutex<HashMap<String, HandoffSlot>>,
+    /// Profile -> target Valet last brought to front (tests read it: a
+    /// headless page reports "visible" whether in front or not).
+    front: Mutex<HashMap<String, String>>,
 }
 
 /// A profile's handoff lock; the value is the outcome of the handoff that
@@ -373,6 +376,7 @@ impl BrowserPool {
             recovery: Mutex::new(HashMap::new()),
             fail_launches: AtomicUsize::new(0),
             handoff_locks: Mutex::new(HashMap::new()),
+            front: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1289,6 +1293,23 @@ impl BrowserPool {
         self.relaunch(profile, self.display, false).await
     }
 
+    /// Bring the tab's page to the front of its browser window (after
+    /// `show`, so the owner sees the tab they were asked about).
+    pub async fn bring_to_front(&self, tab: &str) -> Result<()> {
+        let h = self.tab_handle(tab).await?;
+        h.cdp.call(Some(&h.session), "Page.bringToFront", json!({})).await?;
+        self.front.lock().unwrap().insert(h.profile, h.target);
+        Ok(())
+    }
+
+    /// The tab Valet last brought to front in the profile's browser.
+    #[doc(hidden)]
+    pub fn front_tab(&self, profile: &str) -> Option<String> {
+        let target = self.front.lock().unwrap().get(profile).cloned()?;
+        let inner = self.state.inner.lock().unwrap();
+        inner.tabs.iter().find(|(_, t)| t.profile == profile && t.target == target).map(|(id, _)| id.clone())
+    }
+
     /// True between `show` and `hide`.
     pub fn shown(&self, profile: &str) -> bool {
         self.shown.lock().unwrap().contains_key(profile)
@@ -1501,7 +1522,7 @@ impl BrowserPool {
     async fn reopen_into(&self, profile: &str, entry: &Arc<Entry>, plan: &[Saved], fresh: bool) -> Result<()> {
         let start = if fresh { Some(Self::adopt_start_page(entry).await?) } else { None };
         let mut start_used = false;
-        let mut opened: Vec<(String, String)> = Vec::new(); // (session, url)
+        let mut opened: Vec<(String, String, String)> = Vec::new(); // (session, url, target)
         for (i, s) in plan.iter().enumerate() {
             let target = if let (0, Some(start)) = (i, &start) {
                 start.clone()
@@ -1516,7 +1537,7 @@ impl BrowserPool {
             let is_start = start.as_deref() == Some(target.as_str());
             if self.rebind(profile, entry, s, &target, session.clone(), frame, &url) {
                 start_used |= is_start;
-                opened.push((session, url));
+                opened.push((session, url, target.clone()));
             } else if !is_start {
                 let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
             }
@@ -1529,7 +1550,7 @@ impl BrowserPool {
         // Load them all at once, waiting a bounded time for them to settle.
         let end = Instant::now() + REOPEN_SETTLE.min(self.settle_max);
         let mut loads = Vec::new();
-        for (session, url) in opened.iter().filter(|(_, u)| u != "about:blank") {
+        for (session, url, _) in opened.iter().filter(|(_, u, _)| u != "about:blank") {
             let (cdp, session, url) = (entry.cdp.clone(), session.clone(), url.clone());
             loads.push(tokio::spawn(async move {
                 if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
@@ -1540,8 +1561,10 @@ impl BrowserPool {
         for l in loads {
             let _ = l.await;
         }
-        if let Some((session, _)) = opened.first().filter(|_| fresh) {
-            let _ = entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await;
+        if let Some((session, _, target)) = opened.first().filter(|_| fresh)
+            && entry.cdp.call(Some(session), "Page.bringToFront", json!({})).await.is_ok()
+        {
+            self.front.lock().unwrap().insert(profile.to_owned(), target.clone());
         }
         Ok(())
     }

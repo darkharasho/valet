@@ -222,3 +222,39 @@ async fn sequential_waits_each_ask_and_show() {
     pool.shutdown().await;
     r.unwrap();
 }
+
+#[tokio::test]
+async fn waited_tab_is_brought_to_front() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", PAGE.to_owned()), ("/b", PAGE.replace("Page A", "Page B"))]).await;
+    let pool = Arc::new(pool());
+    let rig = Rig::new("sleep:60");
+    let p = "ho-front";
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        let (pl, n) = (pool.clone(), rig.notifier());
+        let task = tokio::spawn(async move { wait_human(&pl, &n, "t2", "look", Duration::from_secs(60)).await });
+        let end = Instant::now() + Duration::from_secs(20);
+        while !pool.shown(p) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(pool.shown(p), "never shown");
+        // The owner must see the tab the agent asked about, not the first
+        // one. (Headless pages all report "visible", so this reads which
+        // target Valet last brought to front.)
+        let end = Instant::now() + Duration::from_secs(5);
+        while pool.front_tab(p).as_deref() != Some("t2") && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(pool.front_tab(p).as_deref(), Some("t2"), "t2 brought to front");
+        task.abort();
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}

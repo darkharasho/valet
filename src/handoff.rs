@@ -63,6 +63,8 @@ pub async fn wait_human(
 
     let waited = async {
         pool.show(&profile).await?;
+        // `show` fronts the first tab; the owner needs this one.
+        let _ = pool.bring_to_front(tab).await;
         Ok::<_, anyhow::Error>(wait(pool, n, &profile, &body, timeout).await)
     }
     .await;
