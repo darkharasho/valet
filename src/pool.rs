@@ -466,6 +466,14 @@ async fn restore_storage_script(cdp: &Cdp, session: &str, origin: &str, items: &
     r["identifier"].as_str().map(str::to_owned)
 }
 
+const NO_DESKTOP: &str =
+    "no_desktop: the daemon has no desktop session; restart it from your desktop (valet stop, then any valet command)";
+
+/// True if `env` (the daemon's environment) names a desktop session.
+fn has_desktop(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|k| env(k).is_some_and(|v| !v.is_empty()))
+}
+
 fn tab_num(id: &str) -> u64 {
     id.trim_start_matches('t').parse().unwrap_or(u64::MAX)
 }
@@ -1405,6 +1413,9 @@ impl BrowserPool {
     /// (sessionStorage per tab, best effort) carry over; in-page state
     /// does not.
     pub async fn show(&self, profile: &str) -> Result<()> {
+        if self.handoff_display == Display::Visible && !has_desktop(|k| std::env::var_os(k)) {
+            bail!("{NO_DESKTOP}");
+        }
         self.relaunch(profile, self.handoff_display, true).await
     }
 
@@ -1816,6 +1827,18 @@ impl BrowserPool {
 #[cfg(test)]
 mod dialog_log_tests {
     use super::*;
+
+    #[test]
+    fn desktop_needs_wayland_or_x() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| std::ffi::OsString::from(v))
+        };
+        assert!(has_desktop(env(&[("WAYLAND_DISPLAY", "wayland-0")])));
+        assert!(has_desktop(env(&[("DISPLAY", ":0")])));
+        assert!(!has_desktop(env(&[])));
+        assert!(!has_desktop(env(&[("DISPLAY", "")])));
+        assert!(NO_DESKTOP.starts_with("no_desktop: "));
+    }
 
     #[test]
     fn long_messages_are_cut() {
