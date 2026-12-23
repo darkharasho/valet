@@ -157,3 +157,40 @@ async fn text_is_sanitized() {
     assert!(b_count <= 200 + 4, "{b_count}");
     assert!(log.len() < 80 + 200 + 80, "{}", log.len());
 }
+
+#[tokio::test]
+async fn body_markup_and_bidi_neutralized() {
+    let r = Rig::new();
+    r.notifier()
+        .ask(
+            "T",
+            "pay \u{202E}evil <a href=x> & \u{200B}ok",
+            ACTIONS,
+            Duration::from_secs(5),
+        )
+        .await;
+    let log = r.log();
+    assert!(
+        !log.contains('\u{202E}') && !log.contains('\u{200B}'),
+        "{log}"
+    );
+    assert!(log.contains("&lt;a href=x&gt; &amp; ok"), "{log}");
+}
+
+#[tokio::test]
+async fn option_like_title_stays_after_separator_and_timeout_passed() {
+    let r = Rig::new();
+    r.notifier()
+        .ask(
+            "-u low",
+            "B",
+            &[("", "Nameless"), ("ok", "OK")],
+            Duration::from_millis(4000),
+        )
+        .await;
+    let log = r.log();
+    assert!(log.contains("-- -u low"), "{log}");
+    assert!(log.contains("-t 4000"), "{log}");
+    assert!(!log.contains("Nameless"), "{log}");
+    assert!(log.contains("-A ok=OK"), "{log}");
+}

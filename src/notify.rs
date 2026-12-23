@@ -40,7 +40,27 @@ fn on_path(name: &str) -> Option<PathBuf> {
 
 /// Strip control characters and cap at `max` chars.
 fn sanitize(s: &str, max: usize) -> String {
-    s.chars().filter(|c| !c.is_control()).take(max).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !is_spoofing(*c))
+        .take(max)
+        .collect()
+}
+
+/// Invisible / bidi-reordering characters that could hide or reorder text.
+fn is_spoofing(c: char) -> bool {
+    matches!(c,
+        '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{FEFF}')
+}
+
+/// Sanitize a body and escape markup (notify-send bodies accept it).
+fn sanitize_body(s: &str) -> String {
+    sanitize(s, BODY_MAX)
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 impl Notifier {
@@ -72,7 +92,7 @@ impl Notifier {
         c.stdin(Stdio::null());
         c.arg("--")
             .arg(sanitize(title, TITLE_MAX))
-            .arg(sanitize(body, BODY_MAX));
+            .arg(sanitize_body(body));
         c
     }
 
@@ -112,13 +132,18 @@ impl Notifier {
         let mut cmd = Command::new(bin);
         cmd.arg("-a").arg("Valet").arg("-u").arg("critical");
         for (name, text) in actions {
-            let name = sanitize(name, 40).replace('=', "");
+            let name = sanitize(name, 40).replace(['=', ' '], "");
+            if name.is_empty() {
+                continue;
+            }
             cmd.arg("-A").arg(format!("{name}={}", sanitize(text, 40)));
         }
-        cmd.arg("-w")
+        cmd.arg("-t")
+            .arg(timeout.as_millis().to_string())
+            .arg("-w")
             .arg("--")
             .arg(sanitize(title, TITLE_MAX))
-            .arg(sanitize(body, BODY_MAX));
+            .arg(sanitize_body(body));
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
