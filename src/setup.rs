@@ -118,6 +118,20 @@ pub fn checks() -> Vec<Check> {
     ]
 }
 
+/// The path to register: the `valet` on PATH when it is this same binary
+/// (Homebrew's `bin/valet` link survives upgrades; the versioned Cellar path
+/// this process runs from doesn't), else this binary's own path.
+pub fn stable_exe(current: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("valet"))
+                .find(|c| std::fs::canonicalize(c).is_ok_and(|c| c == real))
+        })
+        .unwrap_or_else(|| current.to_path_buf())
+}
+
 /// Add a client and register Valet's MCP server with Claude Code. The token
 /// goes straight from Valet to `claude mcp add`; it is never printed.
 pub fn register_claude(client: &str) -> Result<()> {
@@ -128,7 +142,7 @@ pub fn register_claude(client: &str) -> Result<()> {
     let token = crate::auth::Clients::update(&path, |c| c.add(client)).with_context(|| {
         format!("couldn't add client {client:?} (if it exists: valet client remove {client}, then run this again)")
     })?;
-    let exe = std::env::current_exe().context("finding the valet binary")?;
+    let exe = stable_exe(&std::env::current_exe().context("finding the valet binary")?);
     let status = Command::new("claude")
         .args(["mcp", "add", "valet", "--scope", "user", "-e"])
         .arg(format!("VALET_TOKEN={token}"))
@@ -148,6 +162,34 @@ pub fn register_claude(client: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_exe_prefers_the_path_link() {
+        let d = tempfile::tempdir().unwrap();
+        let cellar = d.path().join("Cellar/valet/1.0/bin");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = cellar.join("valet");
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, bin.join("valet")).unwrap();
+        let other = d.path().join("elsewhere/valet");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "").unwrap();
+        // Changes PATH briefly and restores it; no other lib test depends on PATH.
+        let old = std::env::var_os("PATH");
+        unsafe { std::env::set_var("PATH", &bin) };
+        let got = stable_exe(&real);
+        let not_ours = stable_exe(&other);
+        unsafe {
+            match old {
+                Some(o) => std::env::set_var("PATH", o),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        assert_eq!(got, bin.join("valet"));
+        assert_eq!(not_ours, other, "a different valet on PATH is not used");
+    }
 
     #[test]
     fn checks_cover_every_feature() {
