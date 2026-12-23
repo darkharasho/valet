@@ -230,7 +230,7 @@ After an agent finishes a task by driving pages, Valet can turn the network call
 2. **Core daemon.** Done: profiles, `open` / `snapshot` / `act` / `navigate`, MCP server and CLI, audit log, client tokens.
 3. **1Password login.** Done: `login()` signs a tab in with a login from your 1Password (desktop-app approval by default, service account optional), host-bound, with one-time codes. Out of sight, passkey requests are answered "no passkey here" so sites fall back to a password; verified on a real Google sign-in.
 4. **Handoff.** Done: notifications, `wait_human` with a visible window on demand, approval before risky clicks, a nudge when 1Password waits for you, and the 1Password extension for your own passkeys.
-5. **Valet-owned passkeys.** Valet registers its own passkey on an account (shown there as a separate, revocable device), keeps the key in 1Password, and signs in with it unattended.
+5. **Valet-owned passkeys (parked).** Valet registers its own passkey on an account (shown there as a separate, revocable device), keeps the key in 1Password, and signs in with it unattended.
 6. **First real task.** Done: another agent ran real Google Play Console and App Store Connect (Shorebird) work end to end through Valet.
 7. **Learning site APIs.**
 
