@@ -1,0 +1,98 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check the tag matches Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          ver="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          [ "$tag" = "$ver" ] || { echo "tag v$tag but Cargo.toml says $ver"; exit 1; }
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+
+      # Browser tests skip themselves here (no Chrome on the runner); the
+      # rest still runs.
+      - name: Test
+        run: cargo test --locked -- --test-threads=2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          name="valet-${VERSION}-x86_64-linux"
+          mkdir "$name"
+          cp target/release/valet README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+          echo "SHA=$(cut -d' ' -f1 "$name.tar.gz.sha256")" >> "$GITHUB_ENV"
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" \
+            --title "Valet $VERSION" --generate-notes
+
+      # Updates darkharasho/homebrew-tap through a deploy key that can only
+      # write to that repo. Skipped (with a warning) if the key isn't set.
+      - name: Update the Homebrew formula
+        env:
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          if [ -z "$TAP_KEY" ]; then
+            echo "::warning::HOMEBREW_TAP_DEPLOY_KEY not set; formula not updated"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$TAP_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git clone git@github.com:darkharasho/homebrew-tap.git tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/valet.rb <<EOF
+          class Valet < Formula
+            desc "Headless browser daemon for AI agents"
+            homepage "https://github.com/darkharasho/valet"
+            url "https://github.com/darkharasho/valet/releases/download/v${VERSION}/${ASSET}"
+            version "${VERSION}"
+            sha256 "${SHA}"
+            license "MIT"
+
+            depends_on :linux
+
+            def install
+              bin.install "valet"
+            end
+
+            def caveats
+              <<~TEXT
+                Run \`valet setup\` to install the browser Valet uses and check what its
+                features need. \`valet setup --claude\` also registers Valet with Claude Code.
+              TEXT
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/valet --version")
+            end
+          end
+          EOF
+          cd tap
+          git config user.name "darkharasho"
+          git config user.email "144265798+darkharasho@users.noreply.github.com"
+          git add Formula/valet.rb
+          git commit -m "valet ${VERSION}"
+          git push origin HEAD

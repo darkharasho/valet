@@ -149,24 +149,32 @@ Change them in `~/.config/valet/config.json`:
 - `words`: replaces the default list.
 - `extra_words`: added to whichever list is in use.
 
+## Install
+
+Linux (x86_64). With Homebrew:
+
+```
+brew install darkharasho/tap/valet
+```
+
+Or download `valet-<version>-x86_64-linux.tar.gz` from [Releases](https://github.com/darkharasho/valet/releases) and put `valet` on your `PATH`. Or build it: `cargo install --git https://github.com/darkharasho/valet`.
+
+Then:
+
+```
+valet setup            # installs the browser Valet uses and checks what each feature needs
+valet setup --claude   # also registers Valet with Claude Code (the token is never shown)
+```
+
+`valet setup` downloads a pinned Chrome for Testing build into `~/.local/share/valet/chrome`. It reports what's missing for optional features: `kwin_wayland` and `dbus-run-session` for the out-of-sight display (or use `VALET_DISPLAY=headless`), the `op` CLI for 1Password logins, and `notify-send` for notifications and approvals.
+
 ## Use it
 
-Build and install:
+For other agents, give each its own token. `valet client add` prints it once, so save it:
 
 ```
-cargo install --path .
-```
-
-Give each agent its own token. `valet client add` prints it once, so save it:
-
-```
-valet client add claude-code
-```
-
-Register Valet with Claude Code:
-
-```
-claude mcp add valet -e VALET_TOKEN=<token> -- valet mcp
+valet client add my-agent
+claude mcp add valet -e VALET_TOKEN=<token> -- valet mcp   # what setup --claude does for you
 ```
 
 Or use the CLI. The daemon starts on first use.
