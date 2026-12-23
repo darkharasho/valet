@@ -15,16 +15,15 @@ const POLL: Duration = Duration::from_millis(500);
 const BAR_WORLD: &str = "valet-done-bar";
 
 /// The handoff overlay: a glowing frame around the window (clicks pass
-/// through it) and a compact "Valet" pill with an "I'm done" button (the
-/// agent's reason shows on hover; a swap button moves it to the other
-/// corner when it covers something), so
+/// through it) and a compact "Valet" pill with an "I'm done" button (a swap
+/// button moves it to the other corner when it covers something; the
+/// agent's reason is in the notification), so
 /// it can't be mistaken for the site's own UI. Runs in `BAR_WORLD`, so page
 /// script can't call into it; only a trusted (real) click counts; it comes
-/// back if the page removes it. `__REASON__` is replaced with a JSON string.
+/// back if the page removes it.
 const BAR_JS: &str = r#"(() => {
   if (globalThis.__valetBar) return;
   globalThis.__valetBar = true;
-  const reason = __REASON__;
   let host = null;
   const css = `
     :host { all: initial; }
@@ -36,12 +35,7 @@ const BAR_JS: &str = r#"(() => {
       border: 2px solid #f5a524; box-shadow: 0 6px 24px rgba(0,0,0,.45);
       font: 13px/1.35 system-ui, sans-serif; display: flex; flex-direction: column; gap: 6px; }
     .card.left { right: auto; left: 16px; }
-    .card:hover { border-radius: 12px; }
     .head { font-weight: 700; font-size: 13px; color: #f5a524; letter-spacing: .02em; white-space: nowrap; }
-    .why, .hint { display: none; }
-    .card:hover .why { display: block; color: #d6d6d6; overflow-wrap: anywhere; max-height: 5.4em; overflow: hidden; }
-    .card:hover .hint { display: inline; color: #9aa0a6; font-size: 11px; }
-    .row { display: flex; justify-content: flex-start; align-items: center; gap: 8px; }
     .bar { display: flex; align-items: center; gap: 8px; }
     .swap { all: initial; cursor: pointer; color: #f5a524; font: 700 15px system-ui, sans-serif; padding: 4px 6px;
       border-radius: 6px; }
@@ -66,14 +60,6 @@ const BAR_JS: &str = r#"(() => {
     const head = document.createElement('div');
     head.className = 'head';
     head.textContent = '\u25C6 Valet';
-    const why = document.createElement('div');
-    why.className = 'why';
-    why.textContent = reason;
-    const row = document.createElement('div');
-    row.className = 'row';
-    const hint = document.createElement('span');
-    hint.className = 'hint';
-    hint.textContent = 'Or close this window';
     const b = document.createElement('button');
     const done = () => { b.textContent = 'Done \u2713'; b.className = 'done'; };
     b.textContent = "I'm done";
@@ -95,9 +81,7 @@ const BAR_JS: &str = r#"(() => {
     const bar = document.createElement('div');
     bar.className = 'bar';
     bar.append(head, swap, b);
-    row.append(hint);
-    // Details grow upward on hover, so the buttons never move under the pointer.
-    card.append(why, row, bar);
+    card.append(bar);
     sr.append(style, frame, card);
     root.appendChild(host);
   };
@@ -107,12 +91,6 @@ const BAR_JS: &str = r#"(() => {
   setInterval(ensure, 1000);
 })()"#;
 
-/// The overlay script with the agent's reason in it (as a JSON string, so
-/// nothing in the reason can break out of it).
-fn bar_js(reason: &str) -> String {
-    let r = serde_json::to_string(&cap_reason(reason)).unwrap_or_else(|_| "\"\"".into());
-    BAR_JS.replace("__REASON__", &r)
-}
 pub const REASON_MAX: usize = 120;
 const TITLE_MAX: usize = 80;
 
@@ -227,7 +205,7 @@ pub async fn wait_human(
         Ok(Ok(())) => {
             // `show` fronts the first tab; the owner needs this one.
             let _ = pool.bring_to_front(tab).await;
-            install_bar(pool, &profile, reason).await;
+            install_bar(pool, &profile).await;
             Ok(wait(pool, n, &profile, &body, timeout).await)
         }
         Ok(Err(e)) => Err(e),
@@ -277,8 +255,8 @@ async fn bar_context(h: &crate::pool::TabHandle) -> Option<i64> {
 /// Puts the Done bar on every tab of the shown profile, now and on each
 /// page it loads. Best effort: without it the notification and closing the
 /// window still work.
-async fn install_bar(pool: &BrowserPool, profile: &str, reason: &str) {
-    let js = bar_js(reason);
+async fn install_bar(pool: &BrowserPool, profile: &str) {
+    let js = BAR_JS;
     for h in profile_tabs(pool, profile).await {
         let _ = h
             .cdp

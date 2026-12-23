@@ -105,7 +105,7 @@ When a page needs a person (2FA push, CAPTCHA, a passkey, a decision), the agent
 
 You have three ways to end it:
 
-- **Done:** click **Valet: Done** in the bottom-right corner of the page, or Done on the notification. The window closes and the agent resumes. The page's own scripts can't press the corner button: it lives in Valet's isolated script space and only a real click counts.
+- **Done:** click **I'm done** on the small **◆ Valet** pill in the corner of the page (an amber frame marks the window as Valet's), or Done on the notification. The window closes and the agent resumes. If the pill covers something, its ⇆ button moves it to the other corner. The page's own scripts can't press it: it lives in Valet's isolated script space and only a real click counts.
 - **Close the window:** the agent resumes, and the result says `closed`.
 - **Do nothing:** after 10 minutes by default (`timeout_s` in the tool, `--timeout` in the CLI; at most 30 minutes) the result says `timeout`.
 
