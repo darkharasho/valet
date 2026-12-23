@@ -142,13 +142,7 @@ async fn call_on(h: &TabHandle, object: &str, func: &str, args: Vec<Value>) -> R
 /// the refs came from. Does not take the tab lock (see `BrowserPool::lock_tab`).
 #[doc(hidden)]
 pub async fn click_node(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64) -> Result<()> {
-    let (x, y) = click_point(h, node).await?;
-    pool.verify_document(tab, h).await?;
-    mouse(h, "mouseMoved", x, y, json!({})).await?;
-    let b = json!({ "button": "left", "clickCount": 1 });
-    mouse(h, "mousePressed", x, y, b.clone()).await?;
-    mouse(h, "mouseReleased", x, y, b).await?;
-    Ok(())
+    click_node_gated(pool, tab, h, node, None).await
 }
 
 /// Replace a field's text: focus it, select what is there, check where the
@@ -226,10 +220,18 @@ pub async fn press_enter(pool: &BrowserPool, tab: &str, h: &TabHandle) -> Result
     Ok(())
 }
 
-async fn perform(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, action: Action, value: Option<&str>) -> Result<()> {
+async fn perform(
+    pool: &BrowserPool,
+    tab: &str,
+    h: &TabHandle,
+    node: i64,
+    action: Action,
+    value: Option<&str>,
+    confirm: Option<&Confirm>,
+) -> Result<()> {
     let s = Some(h.session.as_str());
     match action {
-        Action::Click => click_node(pool, tab, h, node).await?,
+        Action::Click => click_node_gated(pool, tab, h, node, confirm).await?,
         Action::Type => {
             let v = value.ok_or_else(|| anyhow!("bad_request: type needs value"))?;
             type_text(pool, tab, h, node, v, false, false).await?;
@@ -290,6 +292,7 @@ pub struct Confirm {
     notifier: Arc<Notifier>,
     /// Normalised, padded with a space each side.
     words: Vec<String>,
+    timeout: Duration,
 }
 
 fn normalize(s: &str) -> String {
@@ -300,7 +303,13 @@ fn normalize(s: &str) -> String {
 impl Confirm {
     pub fn new(notifier: Arc<Notifier>, words: &[String]) -> Self {
         let words = words.iter().map(|w| normalize(w)).filter(|w| !w.is_empty()).map(|w| format!(" {w} ")).collect();
-        Self { notifier, words }
+        Self { notifier, words, timeout: APPROVAL_TIMEOUT }
+    }
+
+    /// Tests: answer window shorter than the default.
+    pub fn with_timeout(mut self, t: Duration) -> Self {
+        self.timeout = t;
+        self
     }
 
     /// Whole-word, case-insensitive match on the name with punctuation stripped.
@@ -310,83 +319,177 @@ impl Confirm {
     }
 }
 
-/// The accessible name for `r` from snapshot text: the quoted name on its
-/// line, else the role.
-fn name_for_ref(snapshot: &str, r: &str) -> String {
-    let suffix = format!(" [{r}]");
-    let Some(line) = snapshot.lines().find(|l| l.ends_with(&suffix)) else {
-        return String::new();
-    };
-    let body = line[..line.len() - suffix.len()].trim_start().trim_start_matches("- ");
-    let role = body.split([' ', ':']).next().unwrap_or("");
-    if let Some(i) = body.find('"') {
-        let rest = &body[i..];
-        // Debug-quoted: find the closing unescaped quote.
-        let mut esc = false;
-        for (j, c) in rest.char_indices().skip(1) {
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                return unescape(&rest[1..j]);
-            }
-        }
-    }
-    role.to_owned()
+fn tidy(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(NAME_MAX).collect()
 }
 
-fn unescape(s: &str) -> String {
-    let mut out = String::new();
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('u') => {
-                // \u{XXXX}
-                let mut hex = String::new();
-                if it.next() == Some('{') {
-                    for h in it.by_ref() {
-                        if h == '}' {
-                            break;
-                        }
-                        hex.push(h);
-                    }
-                }
-                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    out.push(ch);
-                }
-            }
-            Some(o) => out.push(o),
-            None => {}
-        }
+/// Host of the main frame's URL from the frame tree (never page JS); the
+/// scheme when there is no host (`file`, `about`).
+async fn page_host(h: &TabHandle) -> String {
+    let t = h.cdp.call(Some(&h.session), "Page.getFrameTree", json!({})).await.unwrap_or(Value::Null);
+    let u = t["frameTree"]["frame"]["url"].as_str().unwrap_or_default();
+    match url::Url::parse(u) {
+        Ok(u) => match u.host_str() {
+            Some(h) if !h.is_empty() => h.to_owned(),
+            _ => format!("{} page", u.scheme()),
+        },
+        Err(_) => "this page".to_owned(),
     }
-    out
 }
 
 async fn require_approval(c: &Confirm, name: &str, h: &TabHandle) -> Result<()> {
-    let name: String = name.chars().take(NAME_MAX).collect();
-    let v = h
-        .cdp
-        .call(Some(&h.session), "Runtime.evaluate", json!({ "expression": "location.hostname", "returnByValue": true }))
-        .await?;
-    let host = v["result"]["value"].as_str().unwrap_or_default().to_owned();
+    let name = tidy(name);
+    let host = page_host(h).await;
     let body = format!("{name} on {host}");
-    let ans = c
-        .notifier
-        .ask("Approve this action?", &body, &[("approve", "Approve"), ("deny", "Deny")], APPROVAL_TIMEOUT)
-        .await;
+    let ans = c.notifier.ask("Approve this action?", &body, &[("approve", "Approve"), ("deny", "Deny")], c.timeout).await;
     match ans {
         Ask::Chose(a) if a == "approve" => Ok(()),
         Ask::Unavailable => bail!("declined: the owner didn't approve \"{name}\" (no way to ask: notifications unavailable)"),
         _ => bail!("declined: the owner didn't approve \"{name}\""),
     }
+}
+
+fn unreadable() -> anyhow::Error {
+    anyhow!("declined: the owner didn't approve this click (couldn't read what the click would hit)")
+}
+
+/// The DOM node under a point, by backend id (CDP, never page JS).
+async fn hit_at(h: &TabHandle, x: f64, y: f64) -> Result<i64> {
+    let r = h
+        .cdp
+        .call(
+            Some(&h.session),
+            "DOM.getNodeForLocation",
+            json!({ "x": x.round() as i64, "y": y.round() as i64, "includeUserAgentShadowDOM": true }),
+        )
+        .await?;
+    r["backendNodeId"].as_i64().ok_or_else(|| anyhow!("no node at the click point"))
+}
+
+/// Nodes from `from` down to the one with backend id `want` (inclusive).
+fn path_to<'a>(from: &'a Value, want: i64, out: &mut Vec<&'a Value>) -> bool {
+    out.push(from);
+    if from["backendNodeId"].as_i64() == Some(want) {
+        return true;
+    }
+    for key in ["children", "shadowRoots"] {
+        for c in from[key].as_array().into_iter().flatten() {
+            if path_to(c, want, out) {
+                return true;
+            }
+        }
+    }
+    if from["contentDocument"].is_object() && path_to(&from["contentDocument"], want, out) {
+        return true;
+    }
+    out.pop();
+    false
+}
+
+fn text_of(n: &Value, deep: bool, out: &mut String) {
+    if n["nodeType"].as_i64() == Some(3) {
+        out.push_str(n["nodeValue"].as_str().unwrap_or_default());
+        out.push(' ');
+        return;
+    }
+    for c in n["children"].as_array().into_iter().flatten() {
+        if deep || c["nodeType"].as_i64() == Some(3) {
+            text_of(c, deep, out);
+        }
+    }
+    if deep {
+        for c in n["shadowRoots"].as_array().into_iter().flatten() {
+            text_of(c, deep, out);
+        }
+    }
+}
+
+/// Current names of one element: accessible name, visible text (the whole
+/// subtree for the node under the click, its own text for ancestors), and
+/// the attributes that label it.
+async fn names_of(h: &TabHandle, n: &Value, deep: bool, out: &mut Vec<String>) -> Result<()> {
+    if n["nodeType"].as_i64() != Some(1) {
+        return Ok(());
+    }
+    let id = n["backendNodeId"].as_i64().ok_or_else(|| anyhow!("no id"))?;
+    let ax = h
+        .cdp
+        .call(Some(&h.session), "Accessibility.getPartialAXTree", json!({ "backendNodeId": id, "fetchRelatives": false }))
+        .await?;
+    for a in ax["nodes"].as_array().into_iter().flatten() {
+        if let Some(v) = a["name"]["value"].as_str() {
+            out.push(v.to_owned());
+        }
+    }
+    let attrs: Vec<&str> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let tag = n["localName"].as_str().unwrap_or_default();
+    let btn_input = tag == "input"
+        && attrs.chunks(2).any(|p| p[0] == "type" && p.len() == 2 && matches!(p[1].to_lowercase().as_str(), "button" | "submit" | "reset" | "image"));
+    for p in attrs.chunks(2).filter(|p| p.len() == 2) {
+        if matches!(p[0], "aria-label" | "title" | "alt") || (p[0] == "value" && btn_input) {
+            out.push(p[1].to_owned());
+        }
+    }
+    let mut t = String::new();
+    text_of(n, deep, &mut t);
+    out.push(t);
+    Ok(())
+}
+
+/// What a click at (x, y) would hit and every name along the way from the
+/// target down to it. Fails if any of it can't be read.
+async fn names_under(h: &TabHandle, target: i64, x: f64, y: f64) -> Result<(i64, Vec<String>)> {
+    let hit = hit_at(h, x, y).await?;
+    let d = h
+        .cdp
+        .call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": target, "depth": -1, "pierce": true }))
+        .await?;
+    let root = &d["node"];
+    let mut path = Vec::new();
+    let mut names = Vec::new();
+    if path_to(root, hit, &mut path) {
+        let last = path.len() - 1;
+        for (i, n) in path.iter().enumerate() {
+            names_of(h, n, i == last, &mut names).await?;
+        }
+    } else {
+        // Hit outside the target (a label for it): read both.
+        names_of(h, root, false, &mut names).await?;
+        let d = h
+            .cdp
+            .call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": hit, "depth": -1, "pierce": true }))
+            .await?;
+        names_of(h, &d["node"], true, &mut names).await?;
+    }
+    names.retain(|n| !n.trim().is_empty());
+    Ok((hit, names))
+}
+
+/// `click_node`, asking the owner first when anything the click would land
+/// on (the target or what is inside it at the click point) is named like a
+/// risky action. Names are read at click time.
+#[doc(hidden)]
+pub async fn click_node_gated(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, confirm: Option<&Confirm>) -> Result<()> {
+    let (mut x, mut y) = click_point(h, node).await?;
+    if let Some(c) = confirm {
+        let (hit, names) = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
+        if let Some(n) = names.iter().find(|n| c.is_risky(n)) {
+            require_approval(c, n, h).await?;
+            // The owner approved what was there; it must still be there.
+            pool.verify_document(tab, h).await?;
+            (x, y) = click_point(h, node).await?;
+            let (hit2, names2) = names_under(h, node, x, y).await.map_err(|_| unreadable())?;
+            if hit2 != hit || names2 != names {
+                bail!("stale_ref: the page changed while waiting for approval; take a new snapshot");
+            }
+        }
+    }
+    pool.verify_document(tab, h).await?;
+    mouse(h, "mouseMoved", x, y, json!({})).await?;
+    let b = json!({ "button": "left", "clickCount": 1 });
+    mouse(h, "mousePressed", x, y, b.clone()).await?;
+    mouse(h, "mouseReleased", x, y, b).await?;
+    Ok(())
 }
 
 pub async fn act(
@@ -404,20 +507,12 @@ pub async fn act(
     if action == Action::Type && value.is_none() {
         bail!("bad_request: type needs value");
     }
-    if action == Action::Click
-        && let Some(c) = confirm
-    {
-        let name = name_for_ref(&pool.last_snapshot_text(tab), r);
-        if c.is_risky(&name) {
-            require_approval(c, &name, &h).await?;
-        }
-    }
     let res: Result<ActResult> = async {
         let before: HashSet<String> = pool.tabs().await?.into_iter().map(|t| t.tab).collect();
         let old_text = pool.last_snapshot_text(tab);
         // Dialogs are answered by the tab's watcher (a dialog blocks the
         // click that opened it); collected below.
-        perform(pool, tab, &h, node, action, value).await?;
+        perform(pool, tab, &h, node, action, value, confirm).await?;
         crate::settle::wait(&h.cdp, &h.session, SETTLE_MAX).await?;
         let snap = pool.snapshot_raw(tab).await?;
         let v = h
@@ -447,14 +542,6 @@ pub async fn act(
 #[cfg(test)]
 mod confirm_tests {
     use super::*;
-
-    #[test]
-    fn name_parsing() {
-        let snap = "- heading \"Hi\" [e1]\n  - button \"Say \\\"Pay\\\" now\" [e2]\n- button [e3]";
-        assert_eq!(name_for_ref(snap, "e2"), "Say \"Pay\" now");
-        assert_eq!(name_for_ref(snap, "e3"), "button");
-        assert_eq!(name_for_ref(snap, "e9"), "");
-    }
 
     #[test]
     fn matching() {

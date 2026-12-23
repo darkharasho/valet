@@ -57,6 +57,9 @@ pub const DEFAULT_RISKY_WORDS: &[&str] = &[
     "place order",
     "transfer",
     "send money",
+    "for review",
+    "checkout",
+    "subscribe",
 ];
 
 /// Ask the owner before clicking a button whose name reads as irreversible.

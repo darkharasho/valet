@@ -504,6 +504,7 @@ async fn act_type_does_not_blur_the_field() {
 
 mod approval {
     use super::*;
+    use std::time::Duration;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use valet::actions::Confirm;
@@ -597,6 +598,81 @@ mod approval {
             let res = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await?;
             assert!(res.diff.contains("Next page"), "{}", res.diff);
             assert_eq!(rig.log(), "", "no notification for a harmless click");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    const H1: &str = "document.querySelector('h1').textContent='Fired'";
+
+    /// Click `needle` with a denying fake; assert it asks, declines, and the page is unchanged.
+    async fn denied(profile: &'static str, page: String, needle: &str, pause: u64, asked: &str) {
+        let (base, pool, p) = setup!(profile, vec![("/a", page)]);
+        let rig = Rig::new();
+        let confirm = rig.confirm();
+        std::fs::write(rig.path("reply"), "deny").unwrap();
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, needle);
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: "), "{e}");
+            assert!(rig.log().contains(asked), "no ask for {asked}: {}", rig.log());
+            assert!(pool.snapshot("t1").await?.text.contains("Before"), "click went through");
+            Ok(())
+        }
+        .await;
+        pool.shutdown().await;
+        r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wrapper_around_risky_button_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><div role=\"group\" tabindex=\"0\" aria-label=\"Actions\"><button onclick=\"{H1}\">Publish</button></div></body></html>"
+        );
+        denied("act-wrap", page, "group \"Actions\"", 0, "Publish on").await;
+    }
+
+    #[tokio::test]
+    async fn misleading_aria_label_asks() {
+        let page = format!("<html><body><h1>Before</h1><button aria-label=\"Next\" onclick=\"{H1}\">Publish</button></body></html>");
+        denied("act-misleading", page, "button \"Next\"", 0, "Publish on").await;
+    }
+
+    #[tokio::test]
+    async fn relabelled_after_snapshot_asks() {
+        let page = format!(
+            "<html><body><h1>Before</h1><button aria-label=\"Next\" onclick=\"{H1}\">Go</button><script>setTimeout(()=>document.querySelector('button').setAttribute('aria-label','Send for review'),2500)</script></body></html>"
+        );
+        denied("act-relabel", page, "button \"Next\"", 3500, "Send for review on").await;
+    }
+
+    #[tokio::test]
+    async fn for_review_phrase_asks() {
+        let page = format!("<html><body><h1>Before</h1><button onclick=\"{H1}\">Send 3 changes for review</button></body></html>");
+        denied("act-forreview", page, "button \"Send 3 changes for review\"", 0, "Send 3 changes for review on").await;
+    }
+
+    #[tokio::test]
+    async fn dismissed_and_timeout_decline() {
+        let (base, pool, p) = setup!("act-dismiss", vec![("/a", PAGE.into())]);
+        let rig = Rig::new();
+        let confirm = rig.confirm().with_timeout(Duration::from_millis(1500));
+        let r: anyhow::Result<()> = async {
+            pool.open(p, &format!("{base}/a")).await?;
+            let s = pool.snapshot("t1").await?;
+            let b = find_ref(&s.text, "button \"Publish app\"");
+            // No reply file: the fake exits with no choice (dismissed).
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: the owner didn't approve"), "{e}");
+            std::fs::write(rig.path("reply"), "sleep:30").unwrap();
+            let e = act(&pool, "t1", &b, Action::Click, None, Some(&confirm)).await.unwrap_err();
+            assert!(e.to_string().starts_with("declined: the owner didn't approve"), "{e}");
+            assert!(pool.snapshot("t1").await?.text.contains("Before"));
             Ok(())
         }
         .await;
