@@ -125,7 +125,7 @@ fn initialize_and_list() {
     let wh = tools.iter().find(|t| t["name"] == "wait_human").unwrap();
     assert_eq!(
         wh["description"],
-        "Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. The page is reloaded both when it is shown and when it comes back, so unsaved input is lost (cookies and sign-ins are kept): ask for the owner before filling a form, or have them submit it. Say why in reason."
+        "Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. The page is reloaded when it is shown and again when it comes back: sign-ins and ordinary field values are kept, but not passwords, attached files or the step of a multi-step form. Check the form afterwards. Say why in reason."
     );
     assert_eq!(wh["inputSchema"]["required"], json!(["tab", "reason"]));
     let login = tools.iter().find(|t| t["name"] == "login").unwrap();

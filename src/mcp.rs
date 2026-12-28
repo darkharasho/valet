@@ -33,7 +33,7 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"tab":tab},"required":["tab"]}},
         {"name":"login","description":"Sign the tab in with the matching login from the owner's 1Password. Returns logged_in, needs_human (call wait_human with the reason) or no_match (pick one of candidates with item). Never returns secrets.",
          "inputSchema":{"type":"object","properties":{"tab":tab,"item":{"type":"string","description":"Item title, only to choose between candidates."}},"required":["tab"]}},
-        {"name":"wait_human","description":"Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. The page is reloaded both when it is shown and when it comes back, so unsaved input is lost (cookies and sign-ins are kept): ask for the owner before filling a form, or have them submit it. Say why in reason.",
+        {"name":"wait_human","description":"Ask the owner to do something in this tab you can't (2FA, passkey, CAPTCHA, a decision). Shows them the tab and waits until they're done. The page is reloaded when it is shown and again when it comes back: sign-ins and ordinary field values are kept, but not passwords, attached files or the step of a multi-step form. Check the form afterwards. Say why in reason.",
          "inputSchema":{"type":"object","properties":{"tab":tab,"reason":{"type":"string","description":"Why you need them, in a sentence."},
             "timeout_s":{"type":"integer","description":"How long to wait, in seconds (default 600, max 1800)."}},"required":["tab","reason"]}},
         {"name":"tabs","description":"List open tabs with their ids, URLs and titles.",

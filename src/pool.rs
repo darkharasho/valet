@@ -196,6 +196,8 @@ struct Saved {
     /// The page's sessionStorage as (origin, JSON entries), carried into
     /// the reopened page when it loads the same origin.
     storage: Option<(String, String)>,
+    /// What was typed into the page, put back after it has loaded.
+    fields: Option<crate::fields::Fields>,
 }
 
 /// A page `reopen_into` opened for a tab, before it loads.
@@ -204,6 +206,7 @@ struct Reopened {
     url: String,
     target: String,
     storage: Option<(String, String)>,
+    fields: Option<crate::fields::Fields>,
 }
 
 /// Marks a profile as being relaunched by `show`/`hide` until dropped.
@@ -632,6 +635,7 @@ impl BrowserPool {
                         next_ref: t.next_ref,
                         op_lock: t.op_lock.clone(),
                         storage: None,
+                        fields: None,
                     });
                 }
                 inner.dead.insert(id, profile.to_owned());
@@ -1410,8 +1414,9 @@ impl BrowserPool {
     /// Relaunch the profile's browser on the handoff display (normally the
     /// owner's desktop), reopening every tab at its URL under the same id.
     /// Cookies (session ones carried across explicitly) and storage
-    /// (sessionStorage per tab, best effort) carry over; in-page state
-    /// does not.
+    /// (sessionStorage per tab, best effort) carry over, and so does what was
+    /// typed into the page's fields (see `fields`); other in-page state does
+    /// not.
     pub async fn show(&self, profile: &str) -> Result<()> {
         if self.handoff_display == Display::Visible && !has_desktop(|k| std::env::var_os(k)) {
             bail!("{NO_DESKTOP}");
@@ -1555,7 +1560,8 @@ impl BrowserPool {
         // What to reopen: the live tabs at their current URLs, plus the
         // tabs of a shown browser that died (unless closed since).
         let mut plan: Vec<Saved> = Vec::new();
-        let mut sessions: Vec<String> = Vec::new();
+        // Each planned tab's session, and whether Valet typed a secret there.
+        let mut sessions: Vec<(String, bool)> = Vec::new();
         if let Some(e) = &old {
             let reported: HashMap<String, String> =
                 match tokio::time::timeout(Duration::from_secs(5), e.cdp.call(None, "Target.getTargets", json!({})))
@@ -1583,8 +1589,9 @@ impl BrowserPool {
                     next_ref: t.next_ref,
                     op_lock: t.op_lock.clone(),
                     storage: None,
+                    fields: None,
                 });
-                sessions.push(t.session.clone());
+                sessions.push((t.session.clone(), !t.filled.is_empty()));
             }
         }
         // Session cookies and sessionStorage live only in the running
@@ -1593,8 +1600,11 @@ impl BrowserPool {
         // owner closed left its cookies from the last poll (`remember_session_cookies`).
         let cookies = match &old {
             Some(e) => {
-                for (s, session) in plan.iter_mut().zip(&sessions) {
+                for (s, (session, secret)) in plan.iter_mut().zip(&sessions) {
                     s.storage = session_storage(&e.cdp, session).await;
+                    if !secret {
+                        s.fields = crate::fields::read(&e.cdp, session).await;
+                    }
                 }
                 session_cookies(&e.cdp).await
             }
@@ -1662,6 +1672,7 @@ impl BrowserPool {
                         next_ref: t.next_ref,
                         op_lock: t.op_lock.clone(),
                         storage: None,
+                        fields: None,
                     })
                 })
                 .collect();
@@ -1726,7 +1737,7 @@ impl BrowserPool {
             let is_start = start.as_deref() == Some(target.as_str());
             if self.rebind(profile, entry, s, &target, session.clone(), frame, &url) {
                 start_used |= is_start;
-                opened.push(Reopened { session, url, target: target.clone(), storage: s.storage.clone() });
+                opened.push(Reopened { session, url, target: target.clone(), storage: s.storage.clone(), fields: s.fields.clone() });
             } else if !is_start {
                 let _ = entry.cdp.call(None, "Target.closeTarget", json!({ "targetId": target })).await;
             }
@@ -1741,6 +1752,7 @@ impl BrowserPool {
         let mut loads = Vec::new();
         for o in opened.iter().filter(|o| o.url != "about:blank") {
             let (cdp, session, url) = (entry.cdp.clone(), o.session.clone(), o.url.clone());
+            let fields = o.fields.clone();
             let storage = o.storage.clone().filter(|(origin, _)| origin_of(&url) == *origin);
             loads.push(tokio::spawn(async move {
                 let restore = match storage {
@@ -1749,6 +1761,9 @@ impl BrowserPool {
                 };
                 if cdp.call(Some(&session), "Page.navigate", json!({ "url": url })).await.is_ok() {
                     let _ = crate::settle::wait(&cdp, &session, end.saturating_duration_since(Instant::now())).await;
+                }
+                if let Some(f) = fields {
+                    crate::fields::restore(&cdp, &session, &f).await;
                 }
                 if let Some(id) = restore {
                     let _ = cdp

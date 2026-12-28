@@ -10,6 +10,7 @@ pub mod audit;
 pub mod auth;
 pub mod rpc;
 pub mod daemon;
+mod fields;
 pub mod format;
 pub mod mcp;
 pub mod config;

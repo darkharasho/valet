@@ -922,6 +922,74 @@ async fn show_hide_keeps_session_cookies_and_storage() {
     r.unwrap();
 }
 
+const FORM: &str = r#"<html><head><title>Form</title></head><body>
+<label>Name <input id="name" value="old"></label>
+<textarea name="about"></textarea>
+<select name="game"><option value="a">A</option><option value="wow">WoW</option></select>
+<label><input type="checkbox" name="agree"> Agree</label>
+<input type="radio" name="kind" value="x" checked><input type="radio" name="kind" value="y">
+<input class="tag" placeholder="Tag"><input class="tag" placeholder="Tag">
+<div id="rich" contenteditable></div>
+<input id="tracked"><input type="hidden" name="csrf" value="v1">
+<input type="password" id="pw"><input id="otp" name="otp"><input id="cc" autocomplete="cc-number"><input id="plain">
+<input id="ro" readonly value="fixed">
+<div id="late"></div><p id="heard"></p>
+<script>
+// As React does: notice a change only when it didn't go through this page's own setter.
+const t = document.getElementById('tracked'), d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+let known = ''; Object.defineProperty(t, 'value', { get() { return d.get.call(this) }, set(v) { known = v; d.set.call(this, v) } });
+t.addEventListener('input', () => { if (d.get.call(t) !== known) document.getElementById('heard').textContent = 'heard ' + d.get.call(t) });
+document.querySelector('[name=csrf]').value = 'v' + Math.random();
+setTimeout(() => { document.getElementById('late').innerHTML = '<input id="later">' }, 1200);
+</script></body></html>"#;
+
+const FORM_STATE: &str = "JSON.stringify([$('name').value, q('about').value, q('game').value, q('agree').checked, \
+    document.querySelector('[name=kind]:checked').value, [...document.querySelectorAll('.tag')].map(e => e.value).join('|'), \
+    $('rich').innerText.trim(), $('later').value, $('heard').textContent])";
+
+#[tokio::test]
+async fn show_hide_keeps_what_was_typed() {
+    if common::chrome_or_skip().is_none() {
+        return;
+    }
+    common::test_home();
+    let base = common::serve_html(vec![("/a", FORM.to_owned()), ("/b", FORM.to_owned())]).await;
+    let pool = BrowserPool::new(Display::Headless).with_handoff_display(Display::Headless);
+    let p = "pool-handoff-fields";
+    let js = |body: &str| {
+        format!("(() => {{ const $ = i => document.getElementById(i), q = n => document.querySelector('[name=' + n + ']'); {body} }})()")
+    };
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        pool.open(p, &format!("{base}/b")).await?;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        eval(&pool, "t1", &js("$('name').value = 'half-\"filled\" </script>'; q('about').value = 'two\\nlines'; q('game').value = 'wow'; \
+            q('agree').checked = true; document.querySelectorAll('[name=kind]')[1].checked = true; \
+            document.querySelectorAll('.tag')[1].value = 'second'; $('rich').innerText = 'rich text'; $('later').value = 'late'; \
+            $('tracked').value = 'tracked'; $('pw').value = 'hunter2'; $('otp').value = '123456'; $('cc').value = '1'; \
+            $('plain').value = '4111 1111 1111 1111'; window.csrf = q('csrf').value; sessionStorage.csrf = window.csrf")).await?;
+        // A page Valet typed a secret into is left alone.
+        pool.snapshot("t2").await?;
+        eval(&pool, "t2", &js("$('name').value = 'x'")).await?;
+        pool.mark_filled("t2", 1);
+        let want = json!(["half-\"filled\" </script>", "two\nlines", "wow", true, "y", "|second", "rich text", "late", "heard tracked"]).to_string();
+        for step in ["show", "hide"] {
+            if step == "show" { pool.show(p).await? } else { pool.hide(p).await? }
+            let state = eval(&pool, "t1", &js(&format!("return {FORM_STATE}"))).await?;
+            assert_eq!(state, json!(want), "after {step}");
+            let secrets = eval(&pool, "t1", &js("return [$('pw').value, $('otp').value, $('cc').value, $('plain').value].join()")).await?;
+            assert_eq!(secrets, json!(",,,"), "after {step}");
+            let fresh = eval(&pool, "t1", &js("return q('csrf').value !== sessionStorage.csrf")).await?;
+            assert_eq!(fresh, json!(true), "hidden fields are the new page's own");
+            assert_eq!(eval(&pool, "t2", &js("return $('name').value")).await?, json!("old"), "after {step}");
+        }
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
 #[tokio::test]
 async fn show_waits_for_tab_lock() {
     if common::chrome_or_skip().is_none() {
