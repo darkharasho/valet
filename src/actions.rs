@@ -276,10 +276,56 @@ async fn perform(
                 bail!("bad_request: no such file: {v}");
             }
             pool.verify_document(tab, h).await?;
-            h.cdp.call(s, "DOM.setFileInputFiles", json!({ "files": [v], "backendNodeId": node })).await.map_err(node_err)?;
+            let input = if is_file_input(h, node).await? { node } else { file_picker(pool, tab, h, node, confirm).await? };
+            h.cdp.call(s, "DOM.setFileInputFiles", json!({ "files": [v], "backendNodeId": input })).await.map_err(node_err)?;
         }
     }
     Ok(())
+}
+
+/// How long a click may take to ask for a file (browsers let a page do so
+/// for about five seconds after the click).
+const PICKER_WAIT: Duration = Duration::from_secs(5);
+
+async fn is_file_input(h: &TabHandle, node: i64) -> Result<bool> {
+    let d = h.cdp.call(Some(&h.session), "DOM.describeNode", json!({ "backendNodeId": node })).await.map_err(node_err)?;
+    let n = &d["node"];
+    let attrs: Vec<&str> = n["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    Ok(n["nodeName"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("input"))
+        && attrs.chunks(2).any(|a| matches!(a, [k, v] if k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("file"))))
+}
+
+/// Many sites hide the file field behind a button of their own. Click that
+/// (asking first if it looks risky, like any click) and return the field the
+/// page wanted a file for; the system's file picker never opens.
+async fn file_picker(pool: &BrowserPool, tab: &str, h: &TabHandle, node: i64, confirm: Option<&Confirm>) -> Result<i64> {
+    let s = Some(h.session.as_str());
+    let intercept = |on: bool| h.cdp.call(s, "Page.setInterceptFileChooserDialog", json!({ "enabled": on }));
+    let mut events = h.cdp.events();
+    intercept(true).await?;
+    let picked = async {
+        click_node_gated(pool, tab, h, node, confirm).await?;
+        let opened = tokio::time::timeout(PICKER_WAIT, async {
+            loop {
+                match events.recv().await {
+                    Ok(ev) if ev.method == "Page.fileChooserOpened" && ev.session.as_deref() == s => return Some(ev.params),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return None,
+                }
+            }
+        })
+        .await;
+        match opened {
+            Ok(Some(p)) => p["backendNodeId"]
+                .as_i64()
+                .ok_or_else(|| anyhow!("bad_request: this site's file picker has no file field to fill")),
+            Ok(None) => bail!("connection closed"),
+            Err(_) => bail!("bad_request: clicking this didn't open a file picker; upload needs a file field or the button that asks for the file"),
+        }
+    }
+    .await;
+    let _ = intercept(false).await;
+    picked
 }
 
 /// How long the owner has to answer an approval.

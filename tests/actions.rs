@@ -1,6 +1,7 @@
 mod common;
-use valet::actions::{Action, act};
+use valet::actions::{Action, Confirm, act};
 use valet::chrome::Display;
+use valet::notify::Notifier;
 use valet::pool::BrowserPool;
 
 fn find_ref(snap: &str, needle: &str) -> String {
@@ -188,6 +189,48 @@ async fn upload_and_scroll() {
         let b = find_ref(&s.text, "button \"Bottom\"");
         act(&pool, "t1", &b, Action::Scroll, None, None).await?;
         act(&pool, "t1", &b, Action::Scroll, Some("down"), None).await?;
+        Ok(())
+    }
+    .await;
+    pool.shutdown().await;
+    r.unwrap();
+}
+
+#[tokio::test]
+async fn upload_through_a_button() {
+    let (base, pool, p) = setup!(
+        "act-upload-button",
+        vec![(
+            "/a",
+            "<html><body><h1 id=\"r\">none</h1><input type=\"file\" id=\"f\" style=\"display:none\">\
+             <button onclick=\"document.getElementById('f').click()\">Choose File</button>\
+             <button id=\"d\">Detached</button><button>Nothing</button><script>\
+             const show = i => document.getElementById('r').textContent = i.files[0].name;\
+             document.getElementById('f').onchange = e => show(e.target);\
+             document.getElementById('d').onclick = () => setTimeout(() => { const i = document.createElement('input');\
+             i.type = 'file'; i.onchange = () => show(i); i.click(); }, 200);</script></body></html>".into()
+        )]
+    );
+    let r: anyhow::Result<()> = async {
+        pool.open(p, &format!("{base}/a")).await?;
+        let s = pool.snapshot("t1").await?;
+        let dir = tempfile::tempdir()?;
+        for (button, name) in [("Choose File", "one.zip"), ("Detached", "two.zip")] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "x")?;
+            let b = find_ref(&s.text, &format!("button \"{button}\""));
+            let res = act(&pool, "t1", &b, Action::Upload, file.to_str(), None).await?;
+            assert!(res.diff.contains(name), "{button}: {}", res.diff);
+        }
+        let b = find_ref(&s.text, "button \"Nothing\"");
+        let file = dir.path().join("one.zip");
+        let e = act(&pool, "t1", &b, Action::Upload, file.to_str(), None).await.unwrap_err();
+        assert!(e.to_string().starts_with("bad_request: clicking this didn't open a file picker"), "{e}");
+        // The click still asks first when the button looks risky.
+        let confirm = Confirm::new(std::sync::Arc::new(Notifier::disabled()), &["choose file".to_owned()]);
+        let b = find_ref(&s.text, "button \"Choose File\"");
+        let e = act(&pool, "t1", &b, Action::Upload, file.to_str(), Some(&confirm)).await.unwrap_err();
+        assert!(e.to_string().starts_with("declined:"), "{e}");
         Ok(())
     }
     .await;
