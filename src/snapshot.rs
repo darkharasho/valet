@@ -52,6 +52,8 @@ struct Walk<'a> {
     next_ref: usize,
     /// Current recursion depth of `visit`.
     nest: usize,
+    /// How many controls (elements with a ref of their own) we are inside.
+    controls: usize,
     /// Backend ids whose values must never be shown.
     masked: &'a HashSet<i64>,
 }
@@ -257,8 +259,12 @@ impl<'a> Walk<'a> {
             line.push_str(" required");
         }
         let mut r = None;
+        let control = INTERACTIVE.contains(&role) || focusable;
+        // Sites make picture tiles clickable without marking them as
+        // buttons; inside a control the control's own ref does the job.
+        let picture = role == "image" && !name.is_empty() && self.controls == 0;
         if let Some(b) = backend
-            && (INTERACTIVE.contains(&role) || focusable)
+            && (control || picture)
         {
             self.next_ref += 1;
             let rf = format!("e{}", self.next_ref);
@@ -272,6 +278,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let own = shown_name.as_str();
+        self.controls += usize::from(control);
         for c in &children {
             // A nameless focusable generic already shows its full text.
             let own_owned;
@@ -283,6 +290,7 @@ impl<'a> Walk<'a> {
             };
             self.visit(c, depth + 1, own);
         }
+        self.controls -= usize::from(control);
     }
 }
 
@@ -319,6 +327,7 @@ pub fn from_ax_tree_masked(nodes: &[Value], origin: &str, max_lines: usize, mask
         lines: vec![],
         next_ref: 0,
         nest: 0,
+        controls: 0,
         masked,
     };
     for n in nodes {
@@ -640,6 +649,28 @@ mod tests {
             with_prop(n("4", "generic", "", &[]), "focusable", json!(true)),
         ]);
         assert_eq!(l, ["- generic \"Click target\" [e1]", "- generic [e2]"]);
+    }
+
+    #[test]
+    fn named_image_gets_ref_unless_inside_a_control() {
+        let l = body(vec![
+            n("1", "RootWebArea", "t", &["2", "3", "4", "6"]),
+            n("2", "image", "Game tile", &[]),
+            n("3", "image", "", &[]),
+            n("4", "link", "Home", &["5"]),
+            n("5", "image", "Logo", &[]),
+            n("6", "image", "After", &[]),
+        ]);
+        assert_eq!(
+            l,
+            [
+                "- image \"Game tile\" [e1]",
+                "- image",
+                "- link \"Home\" [e2]",
+                "  - image \"Logo\"",
+                "- image \"After\" [e3]"
+            ]
+        );
     }
 
     #[test]
